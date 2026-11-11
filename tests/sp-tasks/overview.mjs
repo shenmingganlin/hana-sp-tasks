@@ -170,7 +170,8 @@ test("explicit unknown project or tag never falls back to the default project", 
 test("04:00 day ranges follow local calendar days across daylight-saving transitions", () => {
   const code = `
     import assert from 'node:assert/strict';
-    import { dayRange, dayStartMs, shiftDay } from './sp-tasks/lib/date.js';
+    import { dayRange, dayStartMs, shiftDay, setDayStartMinutes } from './sp-tasks/lib/date.js';
+    setDayStartMinutes(240);
     for (const [day, hours] of [['2026-03-07', 23], ['2026-10-31', 25]]) {
       const [start, end] = dayRange(day);
       assert.equal(new Date(start).getHours(), 4);

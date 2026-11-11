@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, webcrypto } from "node:crypto";
-import { ATTACHMENT_OPS, validateAttachmentCommand, normalizeAttachmentUrl, projectAttachmentSnapshot } from "../../sp-tasks/lib/attachments-contract.js";
+import { ATTACHMENT_OPS, ATTACHMENT_PATH_LIMIT, validateAttachmentCommand, normalizeAttachmentUrl, projectAttachmentSnapshot } from "../../sp-tasks/lib/attachments-contract.js";
 import { executeAttachments } from "../../sp-hana-bridge/src/attachments.mjs";
 import { registerAttachmentTools, ATTACHMENT_CAPABILITIES } from "../../sp-tasks/lib/attachments-tools.js";
 import { readNotice, resetNoticeCache } from "../../sp-tasks/lib/notice.js";
@@ -57,7 +57,9 @@ function fixture() {
     let attempted = false;
     try {
       if (state.cancelled) throw Object.assign(new Error("Command cancelled."), { code: "SP_COMMAND_CANCELLED" });
-      const data = await executeAttachments(api, op, args, {
+      // 默认按 0.13.0 宿主的方式请求：显式声明认识 FILE 行。
+      const withFiles = { ...args, includeFiles: true };
+      const data = await executeAttachments(api, op, withFiles, {
         write: async (work) => {
           if (state.cancelled) throw Object.assign(new Error("Command cancelled."), { code: "SP_COMMAND_CANCELLED" });
           attempted = true; state.attempts++; return await work();
@@ -69,7 +71,8 @@ function fixture() {
       return { ok: false, error: { code: error.code || "SP_PLUGIN_ERROR", message: error.code ? error.message : "Public API failed." }, ...(attempted ? { outcomeUnknown: true } : {}) };
     }
   };
-  return { state, api, run, list: async () => { const result = await run("attachments.list", listArgs); assert.equal(result.ok, true, JSON.stringify(result)); return result.data; } };
+  // 默认按 0.13.0 宿主的方式取快照（显式要 FILE 行）；不要文件行时用 run 传参。
+  return { state, api, run, list: async () => { const result = await run("attachments.list", { ...listArgs, includeFiles: true }); assert.equal(result.ok, true, JSON.stringify(result)); return result.data; } };
 }
 
 async function withCrypto(value, work) {
@@ -87,6 +90,70 @@ test("the closed contract clones input and normalizes only the new URL", () => {
   assert.equal(input.url, "HTTPS://Example.INVALID:443");
   assert.deepEqual(validateAttachmentCommand("attachments.list", Object.freeze(listArgs)), listArgs);
   assert.deepEqual(validateAttachmentCommand("attachments.remove", removeArgs()), removeArgs());
+});
+
+test("file attachments carry a validated absolute path instead of a URL", () => {
+  const parsed = validateAttachmentCommand("attachments.add", {
+    taskId: "a", kind: "file", path: "C:\\work\\report.pdf", title: "Report", expectedRevision: zeroRevision,
+  });
+  // includeFiles 是文件附件的必然结果：宿主必须声明自己认识 FILE 行。
+  assert.deepEqual(parsed, { taskId: "a", kind: "file", path: "C:\\work\\report.pdf", title: "Report", expectedRevision: zeroRevision, includeFiles: true });
+  // POSIX 绝对路径也要能用，才能在非 Windows 宿主上工作。
+  assert.equal(validateAttachmentCommand("attachments.add", { taskId: "a", kind: "file", path: "/home/u/report.pdf", expectedRevision: zeroRevision }).path, "/home/u/report.pdf");
+  for (const bad of [
+    "report.pdf", "..\\report.pdf", "\\\\server\\share\\report.pdf", "C:\\work\\bad\u0000name.pdf",
+    "C:\\work\\bad\u001fname.pdf", "", "  C:\\work\\report.pdf", "C:\\work\\report.pdf ",
+  ]) {
+    assert.throws(() => validateAttachmentCommand("attachments.add", { taskId: "a", kind: "file", path: bad, expectedRevision: zeroRevision }),
+      (error) => error.code === "SP_BAD_INPUT", `expected ${JSON.stringify(bad)} to be rejected`);
+  }
+});
+
+test("link and file kinds cannot trade fields", () => {
+  // link 不接受 path，file 不接受 url：否则同一行可以同时声称两种来源。
+  assert.throws(() => validateAttachmentCommand("attachments.add", { taskId: "a", kind: "link", url: "https://x.invalid/", path: "C:\\a.pdf", expectedRevision: zeroRevision }),
+    (error) => error.code === "SP_BAD_INPUT");
+  assert.throws(() => validateAttachmentCommand("attachments.add", { taskId: "a", kind: "file", path: "C:\\a.pdf", url: "https://x.invalid/", expectedRevision: zeroRevision }),
+    (error) => error.code === "SP_BAD_INPUT");
+  assert.throws(() => validateAttachmentCommand("attachments.add", { taskId: "a", kind: "image", path: "C:\\a.png", expectedRevision: zeroRevision }),
+    (error) => error.code === "SP_BAD_INPUT");
+  // 默认 kind 仍是 link，但请求体保持 0.5.0 的旧形状：不带 kind，
+  // 否则老插件会把多出来的字段当成未知参数整条拒绝。
+  assert.equal(Object.hasOwn(validateAttachmentCommand("attachments.add", addArgs()), "kind"), false);
+});
+
+test("both validation entry points reject every UNC separator pair before state access", async () => {
+  for (const first of ["/", String.fromCharCode(92)]) {
+    for (const second of ["/", String.fromCharCode(92)]) {
+      const args = { taskId: "a", kind: "file", path: `${first}${second}server/share/report.pdf`, expectedRevision: zeroRevision };
+      assert.throws(() => validateAttachmentCommand("attachments.add", args), (error) => error.code === "SP_BAD_INPUT");
+      const f = fixture(), result = await f.run("attachments.add", args);
+      assert.equal(result.error.code, "SP_BAD_INPUT");
+      assert.equal(f.state.reads + f.state.attempts, 0);
+    }
+  }
+});
+
+test("snapshot projection lists file rows by id and title but never leaks local paths", () => {
+  const projected = projectAttachmentSnapshot({
+    taskId: "a", revision: zeroRevision, totalCount: 3, otherCount: 1,
+    attachments: [
+      { id: "l1", type: "LINK", url: "https://example.invalid/docs" },
+      { id: "f1", type: "FILE", path: "C:\\work\\report.pdf", title: "Report" },
+    ],
+  });
+  assert.deepEqual(projected.attachments, [
+    { id: "l1", type: "LINK", url: "https://example.invalid/docs" },
+    { id: "f1", type: "FILE", title: "Report" },
+  ]);
+  assert.equal(projected.otherCount, 1);
+  // 本地路径是设备隐私：0.5.0 起就明确不外泄，文件附件不能开这个口子。
+  assert.doesNotMatch(JSON.stringify(projected), /report\.pdf|C:\\\\work/);
+  // 没有 id 的文件行仍算在 otherCount 里，不能被当成可编辑附件。
+  assert.throws(() => projectAttachmentSnapshot({
+    taskId: "a", revision: zeroRevision, totalCount: 1, otherCount: 0,
+    attachments: [{ id: null, type: "FILE", path: "C:\\work\\report.pdf" }],
+  }), (error) => error.code === "SP_ATTACHMENT_BAD_STATE");
 });
 
 const invalid = [
@@ -119,15 +186,33 @@ test("unknown field errors expose only keys and never their values", () => {
   });
 });
 
-test("list exposes only editable links and an opaque full-array revision", async () => {
-  const f = fixture(), result = await f.list();
-  assert.deepEqual(result.attachments, [{ id: "l1", type: "LINK", url: "https://example.invalid/docs", title: "Docs" }]);
-  assert.equal(result.taskId, "a"); assert.match(result.revision, /^[a-f0-9]{64}$/);
-  assert.equal(result.totalCount, 6); assert.equal(result.otherCount, 5);
+test("list exposes editable links and file titles but never local paths", async () => {
+  const f = fixture(), result = await f.run("attachments.list", { taskId: "a", includeFiles: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.data.attachments, [
+    { id: "l1", type: "LINK", url: "https://example.invalid/docs", title: "Docs" },
+    { id: "f1", type: "FILE", title: "File" },
+  ]);
+  assert.equal(result.data.taskId, "a"); assert.match(result.data.revision, /^[a-f0-9]{64}$/);
+  assert.equal(result.data.totalCount, 6); assert.equal(result.data.otherCount, 4);
   assert.equal(f.state.reads, 1); assert.equal(f.state.attempts, 0);
-  assert.doesNotMatch(JSON.stringify(result), /secret-value|private|image-metadata|retained|custom|inert legacy/);
-  result.attachments[0].title = "external mutation";
+  assert.doesNotMatch(JSON.stringify(result.data), /secret-value|private|image-metadata|retained|custom|inert legacy/);
+  result.data.attachments[0].title = "external mutation";
   assert.equal(f.state.tasks.a.attachments[0].title, "Docs");
+});
+
+test("a host that does not ask for file rows still gets a link-only snapshot", async () => {
+  // 0.8.0 扩展可能先于 0.13.0 任务台被装上（或任务台被回滚）。旧宿主的契约把
+  // FILE 行当成整份快照无效，所以没有显式要求时只能回链接视图，否则连链接附件都用不了。
+  const f = fixture();
+  const result = await executeAttachments(f.api, "attachments.list", { taskId: "a" }, {
+    write: async (work) => await work(),
+    fail: (code, message) => { throw Object.assign(new Error(message), { code }); },
+  });
+  assert.deepEqual(result.attachments, [{ id: "l1", type: "LINK", url: "https://example.invalid/docs", title: "Docs" }]);
+  assert.equal(result.totalCount, 6);
+  // 文件行计入 otherCount，与 0.7.0 的行为一致。
+  assert.equal(result.otherCount, 5);
 });
 
 test("empty attachment array uses real SHA-256 and ignores unrelated task fields", async () => {
@@ -160,7 +245,54 @@ test("add stores one LINK via only attachments and preserves all original fields
   for (const key of ["id", "title", "isDone", "doneOn", "wontDoOn", "notes", "projectId"]) assert.deepEqual(f.state.tasks.a[key], before[key]);
   assert.notEqual(result.data.revision, snapshot.revision);
   assert.equal(result.data.unchanged, false); assert.equal(result.data.verification, "applied-state");
-  assert.equal(result.data.otherCount, 5); assert.equal(result.data.totalCount, 7);
+  // 文件行也进入可编辑集合，所以 otherCount 只数 IMG/COMMAND 与无 ID 的旧行。
+  assert.equal(result.data.otherCount, 4); assert.equal(result.data.totalCount, 7);
+});
+
+test("add stores one FILE with the validated path and preserves every other row", async () => {
+  const f = fixture(), before = clone(f.state.tasks.a), snapshot = await f.list();
+  const result = await f.run("attachments.add", { taskId: "a", kind: "file", path: "D:\\work\\report.pdf", title: "Report", expectedRevision: snapshot.revision });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.state.attempts, 1);
+  const added = f.state.tasks.a.attachments.at(-1);
+  assert.deepEqual(added, { id: result.data.attachmentId, type: "FILE", path: "D:\\work\\report.pdf", title: "Report", icon: "attachment" });
+  assert.match(added.id, /^hana-file-[a-f0-9-]+$/);
+  assert.equal(JSON.stringify(f.state.tasks.a.attachments.slice(0, -1)), JSON.stringify(before.attachments));
+  assert.equal(result.data.otherCount, 4); assert.equal(result.data.totalCount, 7);
+});
+
+test("duplicate file paths are refused and file rows can be removed", async () => {
+  const f = fixture(), snapshot = await f.list();
+  // Windows 路径大小写不敏感：同一个文件换个大小写不能被当成新附件。
+  const duplicate = await f.run("attachments.add", { taskId: "a", kind: "file", path: "C:\\PRIVATE\\Document.txt", expectedRevision: snapshot.revision });
+  assert.equal(duplicate.error.code, "SP_ATTACHMENT_DUPLICATE");
+  // 插件层自己就该说「路径」而不是「URL」。
+  assert.match(duplicate.error.message, /path/i);
+  assert.doesNotMatch(duplicate.error.message, /normalized URL/i);
+  assert.equal(f.state.attempts, 0);
+  // `.` 段、重复分隔符、混合斜杠都指向同一个文件，不能各挂一份。
+  for (const spelling of ["C:\\PRIVATE\\.\\Document.txt", "C:\\\\PRIVATE\\\\Document.txt", "C:/PRIVATE/Document.txt"]) {
+    const again = await f.run("attachments.add", { taskId: "a", kind: "file", path: spelling, expectedRevision: snapshot.revision });
+    assert.equal(again.error?.code, "SP_ATTACHMENT_DUPLICATE", spelling);
+    assert.equal(f.state.attempts, 0, spelling);
+  }
+  const removed = await f.run("attachments.remove", removeArgs(snapshot.revision, "f1"));
+  assert.equal(removed.ok, true, JSON.stringify(removed));
+  assert.ok(!f.state.tasks.a.attachments.some((row) => row.id === "f1"));
+  assert.equal(removed.data.otherCount, 4);
+});
+
+test("the companion stores local-looking paths as unchanged private metadata", async () => {
+  for (const path of ["C:/synthetic-junction/report.pdf", "Z:/mapped-share/report.pdf", "/synthetic/missing-or-directory"]) {
+    const f = fixture(), before = clone(f.state.tasks.a.attachments), snapshot = await f.list();
+    const result = await f.run("attachments.add", { taskId: "a", kind: "file", path, title: "Metadata only", expectedRevision: snapshot.revision });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(f.state.attempts, 1);
+    assert.equal(f.state.tasks.a.attachments.at(-1).path, path);
+    assert.deepEqual(f.state.tasks.a.attachments.slice(0, -1), before);
+    assert.deepEqual(result.data.attachments.at(-1), { id: result.data.attachmentId, type: "FILE", title: "Metadata only" });
+    assert.equal(JSON.stringify(result).includes(path), false);
+  }
 });
 
 test("an omitted title remains omitted and an explicit empty title is retained", async () => {
@@ -188,7 +320,7 @@ test("remove deletes exactly one link and preserves other links, file paths and 
   assert.equal(result.ok, true); assert.equal(result.data.attachmentId, "l1"); assert.equal(result.data.unchanged, false);
   assert.deepEqual(f.state.tasks.a.attachments, before.slice(1));
   assert.equal(JSON.stringify(f.state.tasks.a.attachments), JSON.stringify(before.slice(1)));
-  assert.equal(result.data.attachments.length, 0); assert.equal(result.data.otherCount, 5); assert.equal(f.state.attempts, 1);
+  assert.deepEqual(result.data.attachments, [{ id: "f1", type: "FILE", title: "File" }]); assert.equal(result.data.otherCount, 4); assert.equal(f.state.attempts, 1);
   const unchanged = await f.run("attachments.remove", removeArgs(result.data.revision));
   assert.equal(unchanged.ok, true); assert.equal(unchanged.data.unchanged, true); assert.equal(f.state.attempts, 1);
   const stale = await f.run("attachments.remove", removeArgs(snapshot.revision));
@@ -196,7 +328,8 @@ test("remove deletes exactly one link and preserves other links, file paths and 
 });
 
 test("non-LINK, unsupported URL and duplicate ID targets are never removed", async () => {
-  for (const attachmentId of ["f1", "img1", "mail", "cmd1", "duplicate"]) {
+  // 文件行现在可以删除，所以只留真正不支持的目标。
+  for (const attachmentId of ["img1", "mail", "cmd1", "duplicate"]) {
     const f = fixture();
     f.state.tasks.a.attachments.push({ id: "duplicate", type: "LINK", path: "https://duplicate.invalid/1" }, { id: "duplicate", type: "LINK", path: "https://duplicate.invalid/2" });
     const snapshot = await f.list(), before = clone(f.state.tasks.a.attachments);
@@ -363,13 +496,107 @@ async function toolFixture() {
   return { ...f, tools, sdk, call: (args) => tools.get("sp_tasks_attachments").execute(args) };
 }
 
-test("registers one closed-schema attachment tool with minimum plugin 0.5.0", async () => {
+test("registers one closed-schema attachment tool that also accepts file adds", async () => {
   const f = await toolFixture(), tool = f.tools.get("sp_tasks_attachments");
   assert.deepEqual([...f.tools.keys()], ["sp_tasks_attachments"]);
   assert.equal(tool.parameters.additionalProperties, false);
   assert.deepEqual(tool.parameters.properties.action.enum, ["list", "add", "remove"]);
+  assert.deepEqual(tool.parameters.properties.kind.enum, ["link", "file"]);
+  assert.equal(tool.parameters.properties.path.maxLength, ATTACHMENT_PATH_LIMIT);
   assert.deepEqual(ATTACHMENT_CAPABILITIES[0].tools, ["sp_tasks_attachments"]);
+  // 链接附件从 0.5.0 就可用，不能被文件附件的新版本门一起锁到 0.8.0。
   assert.equal(ATTACHMENT_CAPABILITIES[0].minimumPluginVersion, "0.5.0");
+});
+
+test("a duplicate file add tells the user about the path, not a URL", async () => {
+  // 插件只回一个 SP_ATTACHMENT_DUPLICATE，宿主必须按 kind 换文案：
+  // 文件比的是路径，链接比的是规范化 URL，说错对象只会让人查错东西。
+  const f = await toolFixture(), snapshot = await f.list();
+  f.state.status.pluginVersion = "0.8.0";
+  // fixture 里已有 C:\private\document.txt；换个大小写仍指向同一文件。
+  const file = await f.call({ action: "add", taskId: "a", kind: "file", path: "C:\\PRIVATE\\DOCUMENT.TXT", expectedRevision: snapshot.revision });
+  assert.equal(file.ok, false, JSON.stringify(file));
+  assert.equal(file.code, "SP_ATTACHMENT_DUPLICATE");
+  assert.doesNotMatch(file.message, /URL/);
+  assert.match(file.message, /路径/);
+  // 链接那条仍要说 URL：同一个错误码，两种对象。
+  const link = await f.call({ action: "add", taskId: "a", url: "https://example.invalid/docs", expectedRevision: snapshot.revision });
+  assert.equal(link.ok, false, JSON.stringify(link));
+  assert.equal(link.code, "SP_ATTACHMENT_DUPLICATE");
+  assert.match(link.message, /URL/);
+});
+
+test("a file add forwards the path and verifies the FILE row without leaking it back", async () => {
+  const f = await toolFixture(), snapshot = await f.list();
+  f.state.status.pluginVersion = "0.8.0";
+  const args = Object.freeze({ action: "add", taskId: "a", kind: "file", path: "D:\\work\\report.pdf", title: "Report", expectedRevision: snapshot.revision });
+  const added = await f.call(args);
+  assert.equal(added.ok, true, JSON.stringify(added));
+  // 0.8.0 宿主必须显式声明认识 FILE 行，插件才会把它放进快照。
+  assert.deepEqual(f.state.bridgeCalls.at(-1), { op: "attachments.add", args: { taskId: "a", kind: "file", path: "D:\\work\\report.pdf", title: "Report", expectedRevision: snapshot.revision, includeFiles: true } });
+  // 结果里只有 id 和标题：本地路径不回传给模型。
+  const row = added.attachments.find((entry) => entry.id === added.attachmentId);
+  assert.deepEqual(row, { id: added.attachmentId, type: "FILE", title: "Report" });
+  assert.doesNotMatch(JSON.stringify(added), /work\\\\report|report\.pdf/);
+  // 回读行类型必须是 FILE，LINK 行不能被当成文件附件确认成功。
+  // 两处都要让篡改「能走到类型检查」：计数必须自洽（否则先在 otherCount 被拒），
+  // revision 必须与 expectedRevision 不同（否则先在 revision 相等处被拒）。
+  const nextRevision = "b".repeat(64);
+  // 可编辑集合多一行：totalCount 加一，otherCount 不变，保持 otherCount + attachments.length === totalCount。
+  const swapped = {
+    ...snapshot, revision: nextRevision, totalCount: snapshot.totalCount + 1,
+    // 保留 title，让失败只能来自类型检查，而不是标题不匹配。
+    attachments: [...snapshot.attachments, { id: added.attachmentId, type: "LINK", url: "https://wrong.invalid/x", title: "Report" }],
+  };
+  for (const wrong of [
+    { ...swapped, attachmentId: added.attachmentId, unchanged: false, verification: "applied-state" },
+    { ...snapshot, revision: nextRevision, attachmentId: added.attachmentId, unchanged: false, verification: "applied-state" },
+  ]) {
+    f.state.bridgeResult = () => wrong;
+    const corrupt = await f.call({ action: "add", ...args });
+    assert.equal(corrupt.code, "SP_BRIDGE_BAD_RESPONSE", JSON.stringify(corrupt)); assert.equal(corrupt.outcomeUnknown, true);
+  }
+});
+
+test("a rejected file path is actionable and never reported as an unknown outcome", async () => {
+  const f = await toolFixture(), snapshot = await f.list();
+  f.state.status.pluginVersion = "0.8.0";
+  f.state.bridgeError = Object.assign(new Error("The file name cannot be used as an attachment title."), { code: "SP_ATTACHMENT_PATH_INVALID" });
+  const result = await f.call({ action: "add", taskId: "a", kind: "file", path: "D:\\nowhere\\gone.pdf", expectedRevision: snapshot.revision });
+  assert.equal(result.code, "SP_ATTACHMENT_PATH_INVALID");
+  // 没入队就没写，不能吓得用户去 list 或重试写。
+  assert.equal(result.outcomeUnknown, false);
+  assert.match(result.message, /绝对路径/);
+  assert.match(result.message, /1000/);
+  assert.doesNotMatch(result.message, /存在|普通文件|64 MiB/);
+  assert.doesNotMatch(JSON.stringify(result), /gone\.pdf|nowhere/);
+});
+
+test("file adds need the 0.8.0 extension while link adds keep working on 0.5.0", async () => {
+  const f = await toolFixture(), snapshot = await f.list();
+  f.state.status.pluginVersion = "0.7.0";
+  const file = await f.call({ action: "add", taskId: "a", kind: "file", path: "D:\\work\\report.pdf", expectedRevision: snapshot.revision });
+  assert.equal(file.code, "SP_BRIDGE_UPGRADE_REQUIRED");
+  assert.equal(f.state.bridgeCalls.length, 0, "被版本门拦下的文件附件不会发到桥接");
+  const link = await f.call({ action: "add", ...addArgs(snapshot.revision) });
+  assert.equal(link.ok, true, JSON.stringify(link));
+  assert.equal(f.state.bridgeCalls.length, 1);
+  // 0.5.0–0.7.0 的插件把 add 的参数集合写死成 taskId/url/title/expectedRevision，
+  // 多一个 kind 就会被当成未知参数整个拒绝。链接附件必须保持旧线上的形状。
+  assert.equal(Object.hasOwn(f.state.bridgeCalls[0].args, "kind"), false, "链接附件不能给老插件塞新的 kind 字段");
+  assert.equal(f.state.bridgeCalls[0].args.url, "https://new.invalid/resource");
+});
+
+test("an untitled link add verifies on its own row instead of reporting an unknown outcome", async () => {
+  // 标题是可选的。插件不给无标题的链接行补 title，所以校验不能要求行里必须有 title，
+  // 否则每次不带标题的添加都写成功却报「结果未知」，还会让用户去 list 复查。
+  const f = await toolFixture(), snapshot = await f.list();
+  const added = await f.call({ action: "add", taskId: "a", url: "https://untitled.invalid/x", expectedRevision: snapshot.revision });
+  assert.equal(added.ok, true, JSON.stringify(added));
+  assert.equal(added.outcomeUnknown, undefined);
+  const row = f.state.tasks.a.attachments.find((item) => item.id === added.attachmentId);
+  assert.equal(row.url ?? row.path, "https://untitled.invalid/x");
+  assert.equal(Object.hasOwn(row, "title"), false);
 });
 
 test("tool runs list/add/remove and strips host context without mutating caller input", async () => {
@@ -377,6 +604,7 @@ test("tool runs list/add/remove and strips host context without mutating caller 
   const args = Object.freeze({ action: "add", ...addArgs(snapshot.revision), context: Object.freeze({ callToken: "secret-value" }) });
   const added = await f.call(args); assert.equal(added.ok, true, JSON.stringify(added));
   assert.equal(args.context.callToken, "secret-value");
+  // 缺省 link 保持 0.5.0 以来的线上形状，不带 kind；否则老插件会整条拒绝。
   assert.deepEqual(f.state.bridgeCalls[1], { op: "attachments.add", args: addArgs(snapshot.revision) });
   assert.doesNotMatch(JSON.stringify(added) + JSON.stringify(f.state.bridgeCalls), /secret-value/);
   const removed = await f.call({ action: "remove", ...removeArgs(added.revision, added.attachmentId) });
@@ -505,8 +733,9 @@ test("production source loader and bundler execute attachment routing entirely i
   const f = fixture();
   new Function("PluginAPI", code.replace("installCompanion(PluginAPI);", "PluginAPI.capture(createCommandExecutor(PluginAPI));"))({ ...f.api, capture: (value) => { execute = value; } });
   assert.equal(typeof execute, "function");
-  const listed = await execute("attachments.list", listArgs);
-  assert.equal(listed.ok, true); assert.equal(listed.data.otherCount, 5);
+  // 打包后的插件同样要按宿主的显式请求才返回 FILE 行。
+  const listed = await execute("attachments.list", { ...listArgs, includeFiles: true });
+  assert.equal(listed.ok, true); assert.equal(listed.data.otherCount, 4);
   const added = await execute("attachments.add", addArgs(listed.data.revision));
   assert.equal(added.ok, true, JSON.stringify(added));
   assert.equal(f.state.writes.length, 1); assert.equal(f.state.writes[0].updates.attachments.at(-1).type, "LINK");

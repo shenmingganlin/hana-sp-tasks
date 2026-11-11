@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import app from "../../sp-tasks/index.js";
-import { dayRange, localDay, shiftDay } from "../../sp-tasks/lib/date.js";
+import { dayRange, localDay, shiftDay, setDayStartMinutes } from "../../sp-tasks/lib/date.js";
 import { readNotice, resetNoticeCache } from "../../sp-tasks/lib/notice.js";
+import { injectNotice } from "../../sp-tasks/lib/inject.js";
 
 globalThis.fetch = async () => { throw new Error("Real network is forbidden in expanded-tools tests"); };
 
@@ -459,7 +460,13 @@ test("timed plans clear dueDay and leave SP to determine the logical day of an e
   assert.equal(created.ok, true);
   assert.equal(created.task.dueDay, null);
   assert.equal(created.task.dueWithTime, earlyMorning);
-  assert.equal(scheduleDay(fixture.state.tasks[0]), "2030-05-19");
+  // 这条断言模拟 SP 按它自己的日界算逻辑日：这里用 04:00 起算，02:30 归前一天。
+  setDayStartMinutes(240);
+  try {
+    assert.equal(scheduleDay(fixture.state.tasks[0]), "2030-05-19");
+  } finally {
+    setDayStartMinutes(0);
+  }
   assert.equal(fixture.writes()[0].body.dueDay, null);
   assert.equal(own(fixture.writes()[0].body, "plannedAt"), false);
   const updated = await fixture.call("sp_tasks_update", { taskIds: [created.task.id], dueWithTime: "2030-05-21 09:30" });
@@ -594,17 +601,17 @@ test("search rejects malformed success lists instead of reporting no tasks", asy
   assert.equal(result.code, "SP_BAD_RESPONSE");
 });
 
-test("empty hook summary removes only its previous injected part", async () => {
+test("hook removes only its owned earlier summary without reading tasks", async () => {
   const fixture = await setup({ tasks: [task("t1")] });
   const handler = fixture.hooks.get("agent/pre-step");
   const userPart = { type: "text", text: "[任务台] This prefix is my own input" };
-  const first = await handler({ messages: [{ role: "user", content: [userPart] }] });
-  assert.equal(first.messages[0].content[1], userPart);
-  await fixture.call("sp_tasks_update", { taskIds: ["t1"], isDone: true });
-  const cleared = await handler({ messages: first.messages });
+  const first = injectNotice([{ role: "user", content: [userPart] }], "[任务台] 旧待办摘要");
+  assert.equal(first[0].content[1], userPart);
+  const cleared = await handler({ messages: first });
   assert.deepEqual(cleared.messages, [{ role: "user", content: [userPart] }]);
   assert.equal(cleared.messages[0].content[0], userPart);
   assert.equal(await handler({ messages: cleared.messages }), undefined);
+  assert.deepEqual(fixture.state.requests, []);
 });
 
 test("a single day's logged time is capped at 24h before writing, while estimates may exceed it", async () => {
@@ -764,4 +771,45 @@ test("registered tools retain their own SDK when another app instance is initial
   assert.equal(result.ok, true);
   assert.equal(first.writes().length, 1);
   assert.equal(second.writes().length, 0);
+});
+
+test("search can ask what is planned for any day, not just today", async () => {
+  // 用户问「明天要做什么」「下周三排了什么」，原先只能翻全部任务自己看。
+  // taskIsPlannedForDay 早就能算任意一天，只是没有工具把它暴露出来。
+  const today = localDay();
+  const tomorrow = shiftDay(today, 1);
+  const nextWeek = shiftDay(today, 7);
+  const [tStart] = dayRange(tomorrow);
+  const fixture = await setup({
+    tasks: [
+      task("today-all-day", { dueDay: today }),
+      task("tomorrow-all-day", { dueDay: tomorrow }),
+      task("tomorrow-timed", { dueWithTime: tStart + 9 * 3_600_000 }),
+      task("next-week", { dueDay: nextWeek }),
+      task("no-date", { dueDay: null }),
+    ],
+  });
+
+  const tomorrowResult = await fixture.call("sp_tasks_search", { plannedFor: "明天" });
+  assert.equal(tomorrowResult.ok, true, JSON.stringify(tomorrowResult));
+  assert.deepEqual(tomorrowResult.tasks.map((t) => t.id).sort(), ["tomorrow-all-day", "tomorrow-timed"]);
+  assert.equal(tomorrowResult.day, tomorrow);
+
+  // 具体日期与相对说法必须落到同一天。
+  const byDate = await fixture.call("sp_tasks_search", { plannedFor: tomorrow });
+  assert.deepEqual(byDate.tasks.map((t) => t.id).sort(), ["tomorrow-all-day", "tomorrow-timed"]);
+
+  const todayResult = await fixture.call("sp_tasks_search", { plannedFor: "今天" });
+  assert.deepEqual(todayResult.tasks.map((t) => t.id), ["today-all-day"]);
+
+  // 没有计划的日子返回空列表，不是全部任务。
+  const empty = await fixture.call("sp_tasks_search", { plannedFor: shiftDay(today, 3) });
+  assert.deepEqual(empty.tasks, []);
+});
+
+test("an unparseable plannedFor is refused instead of silently searching everything", async () => {
+  const fixture = await setup({ tasks: [task("t1", { dueDay: localDay() })] });
+  const bad = await fixture.call("sp_tasks_search", { plannedFor: "下下下个世纪" });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, "SP_BAD_DATE");
 });

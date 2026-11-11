@@ -36,11 +36,17 @@ const setupReport = (overrides = {}) => ({
   ...overrides,
 });
 
-async function openPage(fetchImpl, { setupFetch = () => json(200, setupReport()), clipboard = async () => ({ written: true }), external = async () => ({ opened: true }), pick = async () => ({ resources: [{ kind: "local-file", path: "X:\\picked-folder", isDirectory: true }] }) } = {}) {
+async function openPage(fetchImpl, { setupFetch = () => json(200, setupReport()), clipboard = async () => ({ written: true }), external = async () => ({ opened: true }), pick = async () => ({ resources: [{ kind: "local-file", path: "X:\\picked-folder", isDirectory: true }] }), schedule, cancel } = {}) {
   let finished;
   const idle = new Promise((resolve) => { finished = resolve; });
   const settled = new Set();
+  const timers = [];
+  // 页面只用 setTimeout 做「桥接启动中」的自动重试；默认只记录不触发，
+  // 由测试决定什么时候推进，避免等待态在夹具里无限递归。
+  const scheduleTimer = schedule ?? ((callback, ms) => { timers.push({ callback, ms }); return timers.length; });
+  const cancelTimer = cancel ?? (() => {});
   const downloads = [], blobs = [], revoked = [], clipboardWrites = [], externalOpens = [], picks = [], events = {};
+  const handlersByName = new Map();
   class Element {
     children = [];
     dataset = {};
@@ -75,21 +81,36 @@ async function openPage(fetchImpl, { setupFetch = () => json(200, setupReport())
   const calls = [];
   const body = new Element();
   const context = vm.createContext({
+    AbortSignal,
     document: {
       body,
+      hidden: false,
       getElementById: (id) => elements.get(id),
       createElement: () => new Element(),
+      addEventListener: () => {},
     },
-    Blob, crypto: webcrypto,
+    Blob, AbortSignal, crypto: webcrypto,
     URL: {
       createObjectURL: (blob) => { blobs.push(blob); return `blob:fixture-${blobs.length}`; },
       revokeObjectURL: (url) => revoked.push(url),
     },
-    setTimeout: (callback) => { callback(); return 1; },
-    addEventListener: (name, handler) => { events[name] = handler; },
+    setTimeout: scheduleTimer,
+    clearTimeout: cancelTimer,
+    // 真实 DOM 允许同一事件挂多个监听器；夹具也必须如此，
+    // 否则后注册的 pagehide 会悄悄顶掉先注册的。
+    addEventListener: (name, handler) => {
+      const list = handlersByName.get(name) ?? [];
+      handlersByName.set(name, list);
+      list.push(handler);
+      events[name] = () => list.forEach((fn) => fn());
+    },
     createHanaAppUiSdk: () => ({
       ready: async () => {},
-      api: { fetch: async (path, init) => { calls.push({ path, init }); return path === "/bridge/setup" ? setupFetch(path, init) : fetchImpl(path, init); } },
+      api: { fetch: async (path, init) => {
+        calls.push({ path, init });
+        if (path === "/bridge/setup") return setupFetch(path, init);
+        return fetchImpl(path, init);
+      } },
       clipboard: { writeText: async (value) => { clipboardWrites.push(value); return clipboard(value); } },
       external: { open: async (url) => { externalOpens.push(url); return external(url); } },
       resources: {
@@ -147,7 +168,9 @@ test("安装步骤和主按钮直接可见，排障说明和助手引导收在�
     assert.equal(path, "/diagnose");
     return json(200, { ok: true, verdict: "Fixture connected", steps: [] });
   });
-  assert.deepEqual(page.calls.map(({ path, init }) => ({ path, init })), [{ path: "/desktop-theme", init: undefined }, { path: "/diagnose", init: undefined }, { path: "/bridge/setup", init: undefined }]);
+  assert.deepEqual(page.calls.map(({ path }) => path), ["/desktop-theme", "/diagnose", "/bridge/setup"]);
+  assert.ok(page.calls.every(({ init }) => !init?.method || init.method === "GET"));
+  assert.ok(page.calls.find(call => call.path === "/bridge/setup").init.signal instanceof AbortSignal);
   assert.deepEqual(page.picks, []); assert.deepEqual(page.clipboardWrites, []); assert.deepEqual(page.downloads, []);
   assert.deepEqual(page.elements.get("bridge-assistant-setup").listeners, {});
   assert.doesNotMatch(source, /hana\.(?:chat|sessions|agents|messages)\b/);
@@ -227,19 +250,24 @@ const healthyDiagnosis = (path) => {
 
 test("扩展包保存不再占用卡片中心，设置页保留目录选择与文件写授权", async () => {
   const manifest = JSON.parse(await readFile(new URL("../../sp-tasks/manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.contributes.cards, undefined, "No app card is contributed");
+  assert.deepEqual(manifest.contributes.cards ?? [], []);
   assert.equal(manifest.capabilities.filter((capability) => capability === "app/resources.write").length, 1);
   assert.equal(manifest.capabilities.filter((capability) => capability === "app/ui.open-external").length, 1);
   assert.match(html, /id="bridge-download"/);
   assert.match(html, /id="bridge-copy-path"/);
   assert.match(html, /app\/resources\.write/);
+  assert.doesNotMatch(html, /open-task-guide|task-guide-status/);
+  for (const removed of ["guide.html", "assets/guide.js", "assets/guide.css", "assets/guide-cover.svg"]) {
+    await assert.rejects(readFile(new URL("../../sp-tasks/ui/" + removed, import.meta.url), "utf8"), { code: "ENOENT" });
+  }
   await assert.rejects(readFile(new URL("../../sp-tasks/ui/companion-download.html", import.meta.url), "utf8"), { code: "ENOENT" });
 });
 
 test("打开设置只读取安装信息与诊断，不启用服务或传递令牌", async () => {
   const page = await openPage(healthyDiagnosis);
   assert.deepEqual(page.calls.map(({ path }) => path), ["/desktop-theme", "/diagnose", "/bridge/setup"]);
-  assert.ok(page.calls.every(({ init }) => init === undefined));
+  assert.ok(page.calls.every(({ init }) => !init?.method || init.method === "GET"));
+  assert.ok(page.calls.find(call => call.path === "/bridge/setup").init.signal instanceof AbortSignal);
   assert.equal(page.clipboardWrites.length, 0);
   assert.equal(page.picks.length, 0);
   assert.equal(page.elements.get("bridge-code").value, "");
@@ -250,7 +278,6 @@ test("打开设置只读取安装信息与诊断，不启用服务或传递令�
   assert.match(page.elements.get("bridge-permissions").textContent, /app\/runtime\.execute.*app\/runtime\.native.*app\/runtime\.network/);
   assert.doesNotMatch(html + source, /[CD]:[\\/]Users[\\/]|Ganlin|MyDocuments/);
   assert.match(html, /不向 SP 传送 Hana 令牌/);
-  assert.match(html, /无法检测，也不执行初始化/);
 });
 
 test("刷新后开关跟着真实设置走，不只改状态文字", async () => {
@@ -397,6 +424,9 @@ test("已连接的旧版扩展只提示可更新，不报故障", async () => {
   assert.equal(page.elements.get("bridge-compatibility").hidden, false);
   assert.equal(page.elements.get("bridge-compatibility").dataset.fault, "false");
   assert.match(page.elements.get("bridge-compatibility").textContent, /可以更新到 0\.6\.0/);
+  // 0.8.0 起新版扩展多了文件附件，不能再对用户说「当前版本功能完整」。
+  assert.match(page.elements.get("bridge-compatibility").textContent, /文件附件/);
+  assert.doesNotMatch(page.elements.get("bridge-compatibility").textContent, /功能完整/);
   assert.equal(page.elements.get("bridge-steps").open, false);
 });
 
@@ -537,7 +567,7 @@ test("设置页选文件夹后由后台写扩展包，不打开卡片也不调�
   assert.equal(page.elements.get("bridge-copy-path").hidden, false);
   assert.equal(page.downloads.length, 0);
   assert.equal(page.blobs.length, 0);
-  assert.doesNotMatch(source, /cards\.open|resources\.saveFile\(|createObjectURL|link\.click/);
+  assert.doesNotMatch(source, /resources\.saveFile\(|createObjectURL|link\.click/);
   assert.ok(html.includes("app/resources.write"));
 });
 
@@ -768,4 +798,79 @@ test("普通空令牌保存仍保留已配置的令牌", { timeout: 3000 }, asyn
   page.elements.get("accessToken").value = "";
   await page.save();
   assert.deepEqual(saved, { baseUrl: "http://127.0.0.1:1234" });
+});
+
+test("仍在启动的页面自己重试，连上后停下定时器", async () => {
+  let reads = 0;
+  const report = setupReport({
+    bridge: { available: true, enabled: true, connected: false, running: false, runtimeState: "starting", protocol: 1,
+      error: { code: "SP_BRIDGE_STARTING", message: "SP 扩展连接仍在启动，首次启动可能要一分钟；稍后刷新会沿用同一个进程。" } },
+  });
+  const connected = setupReport({
+    bridge: { available: true, enabled: true, connected: true, running: true, accepting: true, runtimeState: "ready", protocol: 1, pluginVersion: "0.7.0" },
+    compatibility: { state: "compatible", connectedVersion: "0.7.0", requiredVersion: "0.7.0" },
+  });
+  const timers = [];
+  const page = await openPage(healthyDiagnosis, {
+    // 第二次读就是「桥接起来了」：页面必须自己再读一次，不能等用户点刷新。
+    setupFetch: () => { reads++; return json(200, reads === 1 ? report : connected); },
+    schedule: (callback, ms) => { timers.push({ callback, ms }); return timers.length; },
+  });
+  assert.equal(reads, 1);
+  assert.equal(page.elements.get("bridge-overview").dataset.state, "wait");
+  assert.equal(timers.length, 1, "等待态必须安排一次重试");
+  assert.ok(timers[0].ms >= 1000 && timers[0].ms <= 30000, "重试间隔要在 1-30 秒之间");
+  timers[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reads, 2, "重试要真的再读一次");
+  assert.equal(page.elements.get("bridge-overview").dataset.state, "ok", "连上后要显示已连接");
+  assert.equal(page.elements.get("bridge-summary").textContent, "已连接 · 0.7.0");
+});
+
+test("已连接与故障态保留低频只读检查，不自动配对或重启", async () => {
+  const timers = [];
+  const schedule = (callback, ms) => { timers.push({ callback, ms }); return timers.length; };
+  const okReport = setupReport({
+    bridge: { available: true, enabled: true, connected: true, running: true, accepting: true, runtimeState: "ready", protocol: 1, pluginVersion: "0.7.0" },
+    compatibility: { state: "compatible", connectedVersion: "0.7.0", requiredVersion: "0.7.0" },
+  });
+  const ok = await openPage(healthyDiagnosis, { setupFetch: () => json(200, okReport), schedule });
+  assert.equal(ok.elements.get("bridge-overview").dataset.state, "ok");
+  assert.equal(timers.length, 1, "Connected evidence must be refreshed");
+  assert.equal(timers[0].ms, 10000);
+
+  // 权限类故障不会自己好，自动重试只会刷屏；仍然交给用户点刷新。
+  const faultReport = setupReport({
+    bridge: { available: true, enabled: true, connected: false, running: false, protocol: 1,
+      error: { code: "SP_BRIDGE_UNAUTHORIZED", message: "凭据被拒绝。" } },
+  });
+  timers.length = 0;
+  await openPage(healthyDiagnosis, { setupFetch: () => json(200, faultReport), schedule });
+  assert.equal(timers.length, 1, "A read-only heartbeat can notice externally repaired permissions");
+  assert.equal(timers[0].ms, 10000);
+});
+
+test("离开页面清除自动重试", async () => {
+  const timers = [];
+  const cancels = [];
+  const report = setupReport({
+    bridge: { available: true, enabled: true, connected: false, running: false, runtimeState: "starting", protocol: 1,
+      error: { code: "SP_BRIDGE_STARTING", message: "SP 扩展连接仍在启动。" } },
+  });
+  const page = await openPage(healthyDiagnosis, {
+    setupFetch: () => json(200, report),
+    schedule: (callback, ms) => { timers.push({ callback, ms }); return timers.length; },
+    cancel: (id) => { cancels.push(id); },
+  });
+  assert.equal(timers.length, 1);
+  page.events.pagehide();
+  assert.deepEqual(cancels, [1], "离开页面要取消定时器，不能继续读接口");
+});
+
+test("ui automation capability shows the experimental setting badge", async () => {
+  const report = setupReport();
+  report.capabilities.push({ id: "ui_automation", label: "实验性界面自动化", description: "fixture", requires: "ui", available: false, status: "needs_setting", tools: ["sp_tasks_ui_automation"] });
+  const page = await openPage(() => json(200, { ok: false, verdict: "接口未连接", steps: [] }), { setupFetch: () => json(200, report) });
+  const rows = page.elements.get("bridge-capabilities").children;
+  assert.match(rows.at(-1).textContent, /需开启实验功能/);
 });

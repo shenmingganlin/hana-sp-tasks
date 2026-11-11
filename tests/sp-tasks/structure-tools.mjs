@@ -20,6 +20,7 @@ const cleared = (kind, changes) => ({
   ...(changes.color === "" ? { color: kind === "projects" ? "#29a1aa" : null } : {}),
 });
 const json = (data) => new Response(JSON.stringify({ ok: true, data }), { status: 200 });
+const deletionContext = Object.freeze({ sessionPath: "fixture/structure-deletion" });
 
 async function setup() {
   resetNoticeCache();
@@ -42,6 +43,13 @@ async function setup() {
     execute: async (operation, args) => {
       state.calls.push({ operation, args: structuredClone(args) });
       if (state.beforeErrors.has(operation)) throw state.beforeErrors.get(operation);
+      if (operation === "projects.archive") {
+        const row = state.projects.find((item) => item.id === args.projectId);
+        if (!row) throw failure("SP_NO_PROJECT", `Unknown ID: ${args.projectId}`);
+        if (row.title !== args.expectedTitle) throw failure("SP_BRIDGE_CONFIRM_TITLE", "Confirm the exact current project title");
+        row.isArchived = args.archived;
+        return { id: row.id, isArchived: row.isArchived, unchanged: false, completionCleared: false };
+      }
       const [kind, action] = operation.split(".");
       const singular = kind === "projects" ? "project" : "tag";
       assert.ok(kind === "projects" || kind === "tags", `Unexpected kind ${kind}`);
@@ -81,6 +89,7 @@ async function setup() {
     },
   };
   const sdk = {
+    userInteraction: { ask: async () => ({ action: "confirmed" }) },
     tools: { register: async (definition) => { tools.set(definition.name, definition); } },
     config: { getAll: async () => ({ baseUrl: "http://sp.invalid", accessToken: "test-token" }) },
     resources: { read: async () => { throw new Error("Production files and credentials are forbidden"); } },
@@ -95,8 +104,8 @@ async function setup() {
       assert.fail(`Unexpected REST endpoint ${url.pathname}`);
     } },
   };
-  const guard = (work) => async (args) => {
-    try { return await work(args); }
+  const guard = (work) => async (args, hostContext) => {
+    try { return await work(args, hostContext); }
     catch (error) {
       state.errors.push(error);
       return { ok: false, code: error.code, message: error.message, outcomeUnknown: error.outcomeUnknown === true };
@@ -105,7 +114,8 @@ async function setup() {
   await registerStructureTools(sdk, { bridge, guard, ok: (payload) => ({ ok: true, ...payload }) });
   const call = (name, args) => {
     assert.ok(tools.has(name), `Missing tool ${name}`);
-    return tools.get(name).execute(args);
+    return tools.get(name).execute(args !== null && typeof args === "object" && !Array.isArray(args)
+      ? { ...args, context: deletionContext } : args);
   };
   return { state, tools, sdk, bridge, call };
 }
@@ -510,11 +520,14 @@ async function extendedSetup() {
     status: async () => { state.statusCalls++; return state.status; },
     execute: async (op, args) => { state.calls.push({ op, args: structuredClone(args) }); if (state.error) throw state.error; return typeof state.reply === "function" ? state.reply(op, args) : structuredClone(state.reply); },
   };
-  await registerExtendedTools({ tools: { register: async (tool) => { tools.set(tool.name, tool); } } }, {
+  await registerExtendedTools({
+    tools: { register: async (tool) => { tools.set(tool.name, tool); } },
+    userInteraction: { ask: async () => ({ action: "confirmed" }) },
+  }, {
     bridge, ok: (data) => ({ ok: true, ...data }),
-    guard: (work) => async (args) => { try { return await work(args); } catch (error) { return { ok: false, code: error.code, message: error.message, outcomeUnknown: error.outcomeUnknown, createdId: error.createdId }; } },
+    guard: (work) => async (args, hostContext) => { try { return await work(args, hostContext); } catch (error) { return { ok: false, code: error.code, message: error.message, outcomeUnknown: error.outcomeUnknown, createdId: error.createdId }; } },
   });
-  return { state, tools, call: (name, args) => tools.get(name).execute(args) };
+  return { state, tools, call: (name, args) => tools.get(name).execute({ ...args, context: deletionContext }) };
 }
 
 test("extended tools register separate closed schemas and publish truthful capability descriptors", async () => {
@@ -611,4 +624,40 @@ test("workspace reparent sends only a fixed parent change and validates the exac
   const before = f.state.calls.length;
   const unknown = await f.call("sp_tasks_workspace", { ...args, foo: true });
   assert.match(unknown.message, /foo/); assert.equal(f.state.calls.length, before);
+});
+
+test("sp_tasks_projects archive/restore forwards the exact bridge command and zero-writes conflicts", async () => {
+  const f = await setup();
+  f.state.status = { enabled: true, running: true, accepting: true, connected: true, protocol: 1, pluginVersion: "0.7.0" };
+  const archived = await f.call("sp_tasks_projects", { action: "archive", projectId: "project-1", expectedTitle: "Work" });
+  assert.equal(archived.ok, true);
+  assert.deepEqual(f.state.calls.at(-1), { operation: "projects.archive", args: { projectId: "project-1", expectedTitle: "Work", archived: true } });
+  const before = f.state.calls.length;
+  const inbox = await f.call("sp_tasks_projects", { action: "archive", projectId: "INBOX_PROJECT", expectedTitle: "Inbox" });
+  assert.equal(inbox.ok, false);
+  assert.equal(f.state.calls.length, before);
+});
+
+test("archive on an older companion asks for the upgrade instead of reporting an unsupported operation", async () => {
+  // 能力目录说归档需要 0.7.0；工具层若只挡 0.3.0，装 0.6.0 的用户会看到
+  // 「不支持的操作」而不是「请升级插件」，两条路径对同一件事给出不同说法。
+  const f = await setup();
+  f.state.status = { enabled: true, running: true, accepting: true, connected: true, protocol: 1, pluginVersion: "0.6.0" };
+  for (const action of ["archive", "restore"]) {
+    const result = await f.call("sp_tasks_projects", { action, projectId: "project-1", expectedTitle: "Work" });
+    assert.equal(result.code, "SP_BRIDGE_UPGRADE_REQUIRED", action);
+    assert.match(result.message, /0\.7\.0/);
+  }
+  assert.equal(f.state.calls.length, 0);
+});
+
+test("backlog and tag reorder on an older companion asks for 0.7.0", async () => {
+  const f = await extendedSetup();
+  f.state.status = { enabled: true, running: true, accepting: true, connected: true, protocol: 1, pluginVersion: "0.6.0" };
+  for (const contextType of ["backlog", "tag"]) {
+    const result = await f.call("sp_tasks_workspace", { action: "get_order", contextType, contextId: "project-1" });
+    assert.equal(result.code, "SP_BRIDGE_UPGRADE_REQUIRED", contextType);
+    assert.match(result.message, /0\.7\.0/);
+  }
+  assert.equal(f.state.calls.length, 0);
 });

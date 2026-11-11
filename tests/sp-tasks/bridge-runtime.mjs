@@ -2,8 +2,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createBridgeServer } from "../../sp-tasks/runtime/bridge.mjs";
@@ -205,6 +208,117 @@ test("a port collision fails without adopting or stopping the existing service",
   assert.equal((await call(f, "/internal/status")).status, 200);
 });
 
+async function attachmentFileFixture(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "hana-sp-attachment-test-"));
+  t.after(async () => {
+    const absolute = path.resolve(dir), allowed = path.resolve(os.tmpdir()) + path.sep;
+    assert.ok(absolute.startsWith(allowed) && path.basename(absolute).startsWith("hana-sp-attachment-test-"));
+    await rm(absolute, { recursive: true, force: true });
+  });
+  return dir;
+}
+const revision = "a".repeat(64);
+const fileAdd = (file, extra = {}) => ({ taskId: "active-task", kind: "file", path: file, expectedRevision: revision, ...extra });
+
+// Block exported filesystem lookups during attachment requests. Credentials
+// remain a separate exact-path read, never an attachment target lookup.
+async function withoutAttachmentFilesystem(authFile, work) {
+  const calls = [], restore = [];
+  for (const [api, target, methods] of [
+    ["promises", fsPromises, ["stat", "lstat", "realpath", "open", "readFile"]],
+    ["callback", fs, ["stat", "lstat", "realpath", "open", "readFile", "statSync", "lstatSync", "realpathSync", "openSync", "readFileSync"]],
+  ]) {
+    for (const method of methods) {
+      const original = target[method];
+      target[method] = function (file, ...args) {
+        const credentialRead = target === fsPromises && method === "readFile" && file === authFile;
+        calls.push({ api, method, credentialRead });
+        if (credentialRead) return original.call(this, file, ...args);
+        throw new Error("Attachment filesystem access is forbidden");
+      };
+      restore.push(() => { target[method] = original; });
+    }
+  }
+  syncBuiltinESMExports();
+  try { return await work(calls); }
+  finally { for (const reset of restore) reset(); syncBuiltinESMExports(); }
+}
+const attachmentResult = { ok: true, data: { taskId: "active-task", attachments: [], revision, totalCount: 0, otherCount: 0, attachmentId: "hana-file-x", unchanged: false, verification: "applied-state" } };
+
+test("attachment metadata forwards original paths without filesystem resolution or reads", async (t) => {
+  const dir = await attachmentFileFixture(t), oversized = path.join(dir, "huge.bin"), authFile = path.join(dir, BRIDGE_AUTH_FILE);
+  await writeFile(oversized, "");
+  await truncate(oversized, 64 * 1024 * 1024 + 1);
+  await fsPromises.mkdir(path.dirname(authFile), { recursive: true });
+  await writeFile(authFile, JSON.stringify({ protocol: 1 }));
+  const f = await fixture(t);
+  await withoutAttachmentFilesystem(authFile, async (fsCalls) => {
+    assert.equal(JSON.parse(await readFile(authFile, "utf8")).protocol, 1, "Credential reads remain independent");
+    // Directories, oversized files and missing targets are inert metadata. Local-
+    // looking junction and mapped-drive paths must not initiate network lookups.
+    for (const file of [dir, oversized, path.join(dir, "missing.pdf"), "C:\\synthetic-junction\\report.pdf", "Z:\\mapped-share\\report.pdf", "C:/synthetic/./report.pdf", "/synthetic/report.pdf"]) {
+      const pending = execute(f, "attachments.add", fileAdd(file));
+      const command = await next(f);
+      assert.equal(command.op, "attachments.add");
+      assert.equal(command.args.title, file.split(/[\\/]/).at(-1));
+      assert.equal(command.args.path, file);
+      assert.equal(command.args.kind, "file");
+      await report(f, command, attachmentResult);
+      assert.equal((await pending).body.ok, true);
+    }
+    assert.deepEqual(fsCalls, [{ api: "promises", method: "readFile", credentialRead: true }]);
+  });
+});
+
+test("title defaults stay bounded without inspecting targets or exposing paths", async (t) => {
+  const f = await fixture(t);
+  await withoutAttachmentFilesystem(undefined, async (fsCalls) => {
+    const file = `C:\\private-missing-directory\\${"x".repeat(1001)}`;
+    const rejected = await execute(f, "attachments.add", fileAdd(file));
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.body.error.code, "SP_ATTACHMENT_PATH_INVALID");
+    assert.equal(JSON.stringify(rejected).includes("private-missing-directory"), false);
+    assert.notEqual(rejected.body.outcomeUnknown, true);
+    assert.equal((await poll(f)).body.data.command, null);
+    const pending = execute(f, "attachments.add", fileAdd(file, { title: "Q3 report" }));
+    const command = await next(f);
+    assert.equal(command.args.title, "Q3 report");
+    assert.equal(command.args.path, file);
+    await report(f, command, attachmentResult);
+    assert.equal((await pending).body.ok, true);
+    assert.deepEqual(fsCalls, []);
+  });
+});
+
+test("invalid attachment path syntax is rejected without filesystem access or queue delivery", async (t) => {
+  const f = await fixture(t);
+  await withoutAttachmentFilesystem(undefined, async (fsCalls) => {
+    const invalid = [
+      "relative\\report.pdf", "C:relative.pdf", "\\rooted\\report.pdf",
+      "\\\\server\\share\\report.pdf", "//server/share/report.pdf",
+      "/\\server\\share\\report.pdf", "\\/server/share/report.pdf",
+      "\\\\?\\C:\\report.pdf", "\\\\.\\C:\\report.pdf",
+      "C:\\private\\report.pdf\\", "/private/report.pdf/",
+      "C:\\private\\report.pdf" + String.fromCharCode(0), "/private/bad" + String.fromCharCode(31) + "name.pdf",
+      " C:\\private\\report.pdf", "C:\\private\\report.pdf ",
+    ];
+    for (const file of invalid) {
+      const rejected = await execute(f, "attachments.add", fileAdd(file));
+      assert.equal(rejected.status, 400, JSON.stringify(file));
+      assert.equal(rejected.body.error.code, "SP_BRIDGE_BAD_INPUT", JSON.stringify(file));
+      assert.notEqual(rejected.body.outcomeUnknown, true);
+      assert.equal(JSON.stringify(rejected).includes("private"), false);
+    }
+    assert.equal((await poll(f)).body.data.command, null);
+    assert.deepEqual(fsCalls, []);
+    const pending = execute(f, "attachments.add", { taskId: "active-task", url: "https://example.invalid/x", expectedRevision: revision });
+    const command = await next(f);
+    assert.equal(command.args.url, "https://example.invalid/x");
+    await report(f, command, attachmentResult);
+    assert.equal((await pending).body.ok, true);
+  });
+});
+
 async function sdkFixture(t, options = {}) {
   const reserved = await createBridgeServer({ controlToken, pluginToken, port: 0 });
   const port = reserved.port; await reserved.close();
@@ -223,7 +337,7 @@ async function sdkFixture(t, options = {}) {
         assert.equal(JSON.stringify(input).includes(auth.controlToken), false);
         assert.equal(JSON.stringify(input).includes(auth.pluginToken), false);
         service = await createBridgeServer({ ...auth, port, executeTimeoutMs: 500 });
-        current = { runtimeId: `fake-${++count}`, state: "ready", service: { ...input.service, state: "ready" } };
+        current = { runtimeId: `fake-${++count}`, state: "ready", profile: input.profile, service: { ...input.service, state: "ready" } };
         return structuredClone(current);
       },
       fetch: async (id, route, init) => {
@@ -247,10 +361,32 @@ async function sdkFixture(t, options = {}) {
     assert.ok(absolute.startsWith(allowed) && path.basename(absolute).startsWith("hana-sp-bridge-test-"));
     await rm(absolute, { recursive: true, force: true });
   });
-  return { sdk, data, calls, port, dataDir, client: createBridgeClient(sdk, { port }), async plugin() {
+  return { sdk, data, calls, port, dataDir, client: createBridgeClient(sdk, { port, ...options.bridgeOptions }), async plugin() {
     const auth = JSON.parse(await readFile(path.join(dataDir, BRIDGE_AUTH_FILE), "utf8"));
     return { ...auth, base: `http://127.0.0.1:${port}` };
   } };
+}
+
+// Advance the stop deadline only after all preceding HTTP work has completed.
+async function expectUnconfirmedStop(t, f, operation) {
+  const stop = f.sdk.runtime.stop;
+  let signal;
+  const entered = new Promise((resolve) => { signal = resolve; });
+  f.sdk.runtime.stop = async (...args) => {
+    const result = await stop(...args);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    signal();
+    return result;
+  };
+  try {
+    const rejected = assert.rejects(operation, { code: "SP_BRIDGE_STOP_UNCONFIRMED" });
+    await Promise.race([entered, rejected.then(() => { throw new Error("Expected the host stop boundary"); })]);
+    t.mock.timers.tick(16001);
+    await rejected;
+  } finally {
+    t.mock.timers.reset();
+    f.sdk.runtime.stop = stop;
+  }
 }
 
 test("REST-only SDK construction and restore have no bridge side effects", async () => {
@@ -300,7 +436,11 @@ test("a cold start slower than one wait window keeps running and the next call a
   const f = await sdkFixture(t);
   const slow = delayedReady(f);
   const client = createBridgeClient(f.sdk, { port: f.port, readyTimeoutMs: 50, startLimitMs: 5000 });
-  await assert.rejects(client.pair(), { code: "SP_BRIDGE_STARTING" });
+  const paired = await client.pair();
+  assert.equal(paired.pending, true);
+  assert.match(paired.pairingCode, /^HANA-SP1\./);
+  assert.equal(paired.status.runtimeState, "starting");
+  assert.equal(paired.status.running, false);
   assert.equal(slow.stops, 0, "A still-starting runtime is not stopped");
   const status = await client.status();
   assert.equal(status.runtimeState, "starting");
@@ -360,6 +500,162 @@ test("pairing exposes only plugin credentials and explicitly starts one managed 
   assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
 });
 
+test("an isolated-run setting switches the runtime profile without touching the wire protocol", async (t) => {
+  // native 身份会被 Hana 的每次 helper 更新作废，而更新本身不受我们控制。
+  // 所以必须留一条不需要系统身份的退路：profile 变成 local-machine。
+  const isolated = await sdkFixture(t, { bridgeOptions: { isolated: true } });
+  const paired = await isolated.client.pair();
+  assert.equal(paired.status.running, true);
+  const input = isolated.calls.find((entry) => entry.type === "start").input;
+  assert.equal(input.profile, "local-machine");
+  // native 才要求显式外网授权；local-machine 同样要，但语义不同，一起钉住。
+  assert.equal(input.network, "external");
+  // 隔离模式不接受读写根和 callToken，多传一个宿主就整条拒绝。
+  for (const key of ["readRoots", "writeRoots", "callToken", "taskId"]) {
+    assert.equal(Object.hasOwn(input, key), false, key);
+  }
+  assert.equal(JSON.stringify(input).includes("native"), false);
+});
+
+test("switching profiles stops a runtime started under the other profile instead of reusing it", async (t) => {
+  // 宿主不会改写已启动运行时的 profile；复用旧进程等于设置骗人。
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
+  assert.equal(f.calls.filter((entry) => entry.type === "stop").length, 0);
+  await f.client.setIsolated(true);
+  await f.client.restore();
+  const starts = f.calls.filter((entry) => entry.type === "start");
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].input.profile, "native");
+  assert.equal(starts[1].input.profile, "local-machine");
+  assert.ok(f.calls.filter((entry) => entry.type === "stop").length >= 1);
+});
+
+test("profile switch does not replace a runtime when stop rejects", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  f.sdk.runtime.stop = async () => { throw new Error("synthetic stop failure"); };
+  await assert.rejects(f.client.setIsolated(true), { code: "SP_BRIDGE_STOP_UNCONFIRMED" });
+  assert.equal(f.client.isolated(), false);
+  assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
+});
+
+test("profile switch waits for confirmed stop rather than starting another profile", async (t) => {
+  const f = await sdkFixture(t, { keepStopping: true });
+  await f.client.pair();
+  await expectUnconfirmedStop(t, f, () => f.client.setIsolated(true));
+  assert.equal(f.client.isolated(), false);
+  assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
+});
+
+test("an unconfirmed stop blocks later writes even if the old service still accepts them", async (t) => {
+  const f = await sdkFixture(t, { keepStopping: true });
+  await f.client.pair();
+  await expectUnconfirmedStop(t, f, () => f.client.setIsolated(true));
+  await assert.rejects(f.client.execute("tags.create", { title: "Synthetic" }), { code: "SP_BRIDGE_STOP_UNCONFIRMED" });
+  assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 0);
+  assert.equal((await f.client.status()).error?.code, "SP_BRIDGE_STOP_UNCONFIRMED");
+});
+
+test("disabled cold restore stops only the active owned bridge", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  f.data.set("sp-bridge-v1", { ...f.data.get("sp-bridge-v1"), enabled: false });
+  const fresh = createBridgeClient(f.sdk, { port: f.port });
+  assert.equal((await fresh.restore()).enabled, false);
+  assert.equal(f.calls.filter((entry) => entry.type === "stop").length, 1);
+  assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
+});
+
+test("old starting diagnosis cannot return after a recovered runtime exits", async (t) => {
+  const f = await sdkFixture(t), slow = delayedReady(f);
+  const client = createBridgeClient(f.sdk, { port: f.port, readyTimeoutMs: 50 });
+  const paired = await client.pair();
+  assert.equal(paired.pending, true);
+  assert.equal(paired.status.runtimeState, "starting");
+  slow.ready();
+  assert.equal((await client.status()).running, true);
+  await f.sdk.runtime.stop("fake-1");
+  assert.notEqual((await client.status()).error?.code, "SP_BRIDGE_STARTING");
+});
+
+test("a stale status response cannot report the previous profile ready", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  const before = f.sdk.runtime.fetch;
+  let release, entered;
+  const hold = new Promise((resolve) => { release = resolve; });
+  const seen = new Promise((resolve) => { entered = resolve; });
+  f.sdk.runtime.fetch = async (...args) => {
+    if (args[1] === "/internal/status") { entered(); await hold; }
+    return before(...args);
+  };
+  const reading = f.client.status();
+  await seen; await f.client.setIsolated(true); release();
+  const stale = await reading;
+  assert.equal(stale.running, false);
+  assert.equal(stale.transitioning, true);
+});
+
+test("an in-flight write finishes before profile stop and new commands are blocked", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair(); const plugin = await f.plugin();
+  const pending = f.client.execute("projects.create", { title: "Synthetic" });
+  const command = await next(plugin);
+  const switching = f.client.setIsolated(true);
+  const rejected = assert.rejects(pending, (error) => error.outcomeUnknown === true);
+  await assert.rejects(f.client.execute("tags.list", {}), { code: "SP_BRIDGE_TRANSITIONING" });
+  assert.equal(f.calls.filter((entry) => entry.type === "stop").length, 0);
+  await report(plugin, command, { ok: false, error: { code: "SP_VERIFY_FAILED", message: "synthetic verify failure" }, outcomeUnknown: true });
+  await rejected; await switching;
+  assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 1);
+  assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
+});
+
+test("switching profiles never stops a managed runtime that is not this bridge", async (t) => {
+  // sdk.runtime.list() 里可能有本应用别的受管进程；照单全停会误伤别人。
+  const f = await sdkFixture(t);
+  const other = { runtimeId: "other-service", state: "ready", profile: "native", service: { id: "some-other-service", state: "ready" } };
+  const list = f.sdk.runtime.list;
+  f.sdk.runtime.list = async () => [...(await list()), structuredClone(other)];
+  await f.client.pair();
+  const stopped = [];
+  const stop = f.sdk.runtime.stop;
+  f.sdk.runtime.stop = async (id) => { stopped.push(id); return stop(id); };
+  await f.client.setIsolated(true);
+  assert.equal(stopped.includes("other-service"), false);
+  assert.equal(f.sdk.runtime.list !== list, true);
+});
+
+test("status never claims an expired authenticated plugin lease is connected", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  const before = f.sdk.runtime.fetch;
+  f.sdk.runtime.fetch = (id, route, init) => route === "/internal/status"
+    ? Promise.resolve(new Response(JSON.stringify({ ok: true, data: {
+      accepting: true, connected: true, protocol: 1, pluginVersion: "0.8.0", lastSeen: 123 } })))
+    : before(id, route, init);
+  assert.equal((await f.client.status()).connected, false);
+});
+
+test("the settings page never claims the identity is fine when the host says it is not", async (t) => {
+  // 设置页过去把 nativeIdentity 写死成 not-checked，用户只能看到一个技术错误码。
+  const { createBridgeSetup } = await import("../../sp-tasks/lib/bridge-setup.js");
+  const setup = createBridgeSetup({
+    bridge: { status: async () => ({ available: true, configured: true, enabled: true, running: false, connected: false, protocol: 1,
+      error: { code: "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY", message: "raw host text that must not reach the page" } }) },
+    version: "0.14.0",
+    platform: "win32",
+  });
+  const result = await setup();
+  assert.equal(result.requirements.nativeIdentity, "not-ready");
+  // 原始错误文本可能带路径或令牌，一律不往页面透。
+  assert.equal(JSON.stringify(result).includes("raw host text"), false);
+  assert.match(result.requirements.nativeIdentityHint, /native.*身份/);
+  assert.match(result.requirements.nativeIdentityHint, /授权/);
+});
+
 test("client preserves unknown outcomes and created IDs without automatic replay", async (t) => {
   const f = await sdkFixture(t);
   await f.client.pair(); const plugin = await f.plugin();
@@ -369,6 +665,37 @@ test("client preserves unknown outcomes and created IDs without automatic replay
   await report(plugin, command, { ok: false, error: { code: "SP_VERIFY_FAILED", message: "Query the new object before retrying." }, createdId: "created-once", outcomeUnknown: true });
   await rejection;
   assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 1);
+});
+
+test("plugin error text cannot escape through the model-facing client", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair(); const plugin = await f.plugin();
+  const pending = f.client.execute("projects.create", { title: "Synthetic" });
+  const rejected = assert.rejects(pending, (error) => error.code === "SP_VERIFY_FAILED" && error.outcomeUnknown === true &&
+    error.createdId === "synthetic-created" && !error.message.includes("secret-sentinel") && !error.message.includes("private\\token.txt"));
+  await report(plugin, await next(plugin), { ok: false, error: { code: "SP_VERIFY_FAILED", message: "C:\\private\\token.txt secret-sentinel" },
+    outcomeUnknown: true, createdId: "synthetic-created" });
+  await rejected;
+  assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 1);
+});
+
+test("unknown plugin codes hide private details and keep writes uncertain", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair(); const plugin = await f.plugin();
+  const pending = f.client.execute("projects.create", { title: "Synthetic" });
+  const rejected = assert.rejects(pending, (error) => error.code === "SP_BRIDGE_PLUGIN_ERROR" &&
+    error.outcomeUnknown === true && !error.message.includes("secret-sentinel"));
+  await report(plugin, await next(plugin), { ok: false, error: { code: "SP_SECRET_NOT_ALLOWLISTED", message: "secret-sentinel" } });
+  await rejected;
+  assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 1);
+});
+
+test("malformed write createdId never leaks plugin text", async (t) => {
+  const f = await sdkFixture(t, { reply: () => new Response(JSON.stringify({ ok: false,
+    error: { code: "SP_VERIFY_FAILED", message: "secret-sentinel" }, createdId: "../invalid" })) });
+  await f.client.pair();
+  await assert.rejects(f.client.execute("projects.create", { title: "Synthetic" }),
+    (error) => error.outcomeUnknown === true && !error.message.includes("secret-sentinel") && !error.createdId);
 });
 
 test("enabled recovery atomically replaces an existing credentials file without rotating or leaking tokens", async (t) => {
@@ -404,7 +731,7 @@ test("a quiesced service cannot be silently reused if the host could not stop it
   const f = await sdkFixture(t, { stopError: true });
   await f.client.pair();
   await assert.rejects(f.client.disable());
-  await assert.rejects(f.client.pair(), { code: "SP_BRIDGE_STOPPING" });
+  await assert.rejects(f.client.pair(), { code: "SP_BRIDGE_STOP_UNCONFIRMED" });
   assert.equal(f.calls.filter((entry) => entry.type === "start").length, 1);
 });
 
@@ -431,6 +758,30 @@ test("a read whose runtime vanished re-checks the host once; writes are not rese
   await report(plugin, await next(plugin), { ok: true, data: { tags: [] } });
   assert.deepEqual(await pending, { tags: [] });
   assert.equal(f.calls.filter((entry) => entry.type === "start").length, 2);
+});
+
+test("a lost read yields to a queued profile switch instead of deadlocking its own lease", async (t) => {
+  const f = await sdkFixture(t);
+  await f.client.pair();
+  const before = f.sdk.runtime.fetch;
+  let entered, release;
+  const seen = new Promise((resolve) => { entered = resolve; });
+  const hold = new Promise((resolve) => { release = resolve; });
+  f.sdk.runtime.fetch = async (...args) => {
+    if (args[1] === "/internal/execute") { entered(); await hold; throw new Error("synthetic lost read"); }
+    return before(...args);
+  };
+  const pending = f.client.execute("tags.list", {});
+  await seen;
+  const switching = f.client.setIsolated(true);
+  const outcomes = Promise.allSettled([pending, switching]);
+  release();
+  const [read, changed] = await outcomes;
+  assert.equal(read.status, "rejected");
+  assert.equal(read.reason.code, "SP_BRIDGE_TRANSITIONING");
+  assert.equal(changed.status, "fulfilled");
+  assert.equal(f.client.isolated(), true);
+  assert.equal(f.calls.filter((entry) => entry.route === "/internal/execute").length, 0);
 });
 
 test("client treats missing or malformed write replies as unknown and never retries", async (t) => {
@@ -468,5 +819,5 @@ test("failed process stop reports failure after safely disabling command deliver
 test("invalid quiesce acknowledgement plus an unfinished stop is not reported as success", async (t) => {
   const f = await sdkFixture(t, { badDisable: true, keepStopping: true });
   await f.client.pair();
-  await assert.rejects(f.client.disable(), { code: "SP_BRIDGE_STOP_UNCONFIRMED" });
+  await expectUnconfirmedStop(t, f, () => f.client.disable());
 });

@@ -4,7 +4,7 @@ import { createContext, runInContext } from "node:vm";
 import { UI_CONTROL_COMMANDS, validateUiControlCommand } from "../../sp-tasks/lib/ui-control-contract.js";
 import { registerUiControlTools, UI_CONTROL_CAPABILITIES } from "../../sp-tasks/lib/ui-control-tools.js";
 import { executeUiControl } from "../../sp-hana-bridge/src/ui-control.mjs";
-import { createCommandExecutor } from "../../sp-hana-bridge/src/companion.mjs";
+import { createCommandExecutor, VERSION } from "../../sp-hana-bridge/src/companion.mjs";
 import { createPluginCode, loadPluginSources } from "../../sp-hana-bridge/scripts/build.mjs";
 import { validateCommand } from "../../sp-tasks/lib/bridge-protocol.js";
 import { SpError } from "../../sp-tasks/lib/sp.js";
@@ -286,7 +286,7 @@ async function bundledUiFixture(t, { lostDispatchReply = false, lostResultAck = 
         const body = JSON.parse(options.body);
         if (target.pathname === "/plugin/poll") {
           state.polls++;
-          assert.equal(body.protocol, 1); assert.equal(body.version, "0.6.0");
+          assert.equal(body.protocol, 1); assert.equal(body.version, VERSION);
           if (state.polls <= 2) return response({ command: clone(command) });
           return new Promise((_resolve, reject) => {
             const abort = () => reject(new Error("Fixture poll aborted"));

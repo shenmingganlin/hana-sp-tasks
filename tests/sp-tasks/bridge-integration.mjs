@@ -255,12 +255,15 @@ async function fixture(t) {
     return envelope.data;
   }
   const tools = new Map();
-  const toolSdk = { tools: { register: async (definition) => { tools.set(definition.name, definition); } } };
+  const toolSdk = {
+    tools: { register: async (definition) => { tools.set(definition.name, definition); } },
+    userInteraction: { ask: async () => ({ action: "confirmed" }) },
+  };
   const toolOptions = {
     bridge: { status: async () => ({ available: true, enabled: true, running: true, ...await control("/internal/status") }), execute: (op, args) => control("/internal/execute", { op, args }) },
     ok: (value) => ({ ok: true, ...value }),
-    guard: (work) => async (args) => {
-      try { return await work(args); }
+    guard: (work) => async (args, hostContext) => {
+      try { return await work(args, hostContext); }
       catch (error) {
         assert.ok(error instanceof SpError, "Tool adapters must translate bridge failures");
         return { ok: false, code: error.code, message: error.message,
@@ -275,7 +278,7 @@ async function fixture(t) {
   const pairing = `HANA-SP1.${Buffer.from(JSON.stringify({ protocol: 1, url: BRIDGE_URL, token: pluginToken })).toString("base64url")}`;
   await plugin.pair(pairing);
   await until(() => service.status().connected, "The actual SP client must poll the actual test bridge");
-  const call = (kind, args = {}) => tools.get(`sp_tasks_${kind}`).execute(args);
+  const call = (kind, args = {}) => tools.get(`sp_tasks_${kind}`).execute({ ...args, context: { sessionPath: "fixture/bridge-deletion" } });
   const repair = (args) => control("/internal/execute", { op: "tasks.repairCompletion", args });
   const idle = () => until(() => !plugin.status().pending, "The plugin must finish acknowledging the previous command");
   return { state, writes, faults, reports, controls, requests, snacks, plugin, call, repair, idle };

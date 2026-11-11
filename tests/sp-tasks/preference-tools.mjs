@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
 import { registerPreferenceTools, PREFERENCE_CAPABILITIES } from "../../sp-tasks/lib/preference-tools.js";
 import { SpError } from "../../sp-tasks/lib/sp.js";
 import { readNotice, resetNoticeCache } from "../../sp-tasks/lib/notice.js";
+import { setDayStartMinutes } from "../../sp-tasks/lib/date.js";
 
 globalThis.fetch = async () => { throw new Error("Real network is forbidden in preference tool tests"); };
+// 写入 misc.startOfNextDayTime 会改进程级的日界；别的用例不该继承它。
+after(() => setDayStartMinutes(0));
 const defaults = {
   sound: { volume: 75, isIncreaseDoneSoundPitch: true, doneSound: "ding-small-bell.mp3", breakReminderSound: null, trackTimeSound: null },
   focusMode: { focusModeSound: "off", focusModeSoundVolume: 50 },
@@ -16,13 +19,16 @@ const defaults = {
   taskBehavior: { isConfirmBeforeDelete: true, isAutoAddWorkedOnToToday: true, isAutoMarkParentAsDone: false, isTrayShowCurrent: true, isMarkdownFormattingInNotesEnabled: true },
   timeTracking: { defaultEstimate: 0, defaultEstimateSubTasks: 0, isNotifyWhenTimeEstimateExceeded: true, isAutoStartNextTask: false, isTrackingReminderEnabled: false, isTrackingReminderShowOnMobile: false, trackingReminderMinTime: 300000, isTrackingReminderNotify: false, isTrackingReminderFocusWindow: false },
   reminderDefaults: { isCountdownBannerEnabled: true, countdownDuration: 600000, defaultTaskRemindOption: "AtStart", isFocusWindow: false },
+  misc: { startOfNextDayTime: "04:00" },
+  localization: { firstDayOfWeek: 1, dateTimeLocale: "en-us" },
+  appFeatures: { isBoardsEnabled: true, isHabitsEnabled: false, isFocusModeEnabled: false, isPlannerEnabled: true, isScheduleDayPanelEnabled: true, isIssuesPanelEnabled: false, isFinishDayEnabled: true },
 };
 const edit = (section = "sound", updates = { volume: 20 }) => ({ action: "update", section, expected: structuredClone(defaults[section]), updates });
 
 async function setup() {
   const tools = new Map();
   const state = {
-    status: { enabled: true, running: true, connected: true, protocol: 1, pluginVersion: "0.5.0" },
+    status: { enabled: true, running: true, connected: true, protocol: 1, pluginVersion: "0.7.0" },
     calls: [], errors: [], statusReads: 0, statusError: null, error: null, override: null, settings: structuredClone(defaults), noticeReads: 0,
   };
   const sdk = {
@@ -46,7 +52,7 @@ async function setup() {
   };
   const guard = (work) => async (args) => {
     try { return await work(args); }
-    catch (error) { state.errors.push(error); return { ok: false, code: error.code, outcomeUnknown: error.outcomeUnknown === true }; }
+    catch (error) { state.errors.push(error); return { ok: false, code: error.code, message: error.message, outcomeUnknown: error.outcomeUnknown === true }; }
   };
   await registerPreferenceTools(sdk, { bridge, guard, ok: (data) => ({ ok: true, ...data }) });
   return { state, tools, sdk, call: (args) => tools.get("sp_tasks_preferences").execute(args) };
@@ -59,7 +65,7 @@ test("registers one closed-schema preference tool and its capability", async () 
   assert.equal(schema.additionalProperties, false);
   assert.equal(schema.properties.expected.additionalProperties, false);
   assert.equal(schema.properties.updates.additionalProperties, false);
-  assert.deepEqual(schema.properties.section.enum, ["sound", "focusMode", "schedule", "pomodoro", "focusDefaults", "takeABreak", "display", "taskBehavior", "timeTracking", "reminderDefaults"]);
+  assert.deepEqual(schema.properties.section.enum, ["sound", "focusMode", "schedule", "pomodoro", "focusDefaults", "takeABreak", "display", "taskBehavior", "timeTracking", "reminderDefaults", "misc", "localization", "appFeatures"]);
   assert.deepEqual(PREFERENCE_CAPABILITIES[0].tools, ["sp_tasks_preferences"]);
   assert.equal(PREFERENCE_CAPABILITIES[0].minimumPluginVersion, "0.3.0");
   assert.deepEqual(PREFERENCE_CAPABILITIES.slice(1).map((entry) => [entry.id, entry.minimumPluginVersion]), [["focus_preferences", "0.4.0"], ["break_preferences", "0.4.0"], ["display_preferences", "0.5.0"], ["task_behavior_preferences", "0.5.0"], ["tracking_preferences", "0.5.0"], ["reminder_preferences", "0.5.0"]]);
@@ -80,7 +86,7 @@ for (const section of Object.keys(defaults)) {
 
 const badInputs = [
   null, [], "sound", {}, { action: "delete", section: "sound" },
-  { action: "get", section: "sync" }, { action: "get", section: "misc" }, { action: "get", section: "flowtime" },
+  { action: "get", section: "sync" }, { action: "get", section: "flowtime" }, { action: "get", section: "lng" },
   { action: "get", section: "sound", updates: { volume: 10 } }, { action: "get", section: "sound", expected: defaults.sound },
   { action: "get", section: "sound", foo: true }, { action: "get", section: "sound", callToken: "untrusted" },
   { ...edit(), action: "dispatchAction" }, { ...edit(), meta: { isPersistent: true } },
@@ -130,6 +136,9 @@ for (const [section, updates] of [
   ["taskBehavior", { isConfirmBeforeDelete: false, isAutoAddWorkedOnToToday: false, isAutoMarkParentAsDone: true, isTrayShowCurrent: false, isMarkdownFormattingInNotesEnabled: false }],
   ["timeTracking", { defaultEstimate: 1800000, defaultEstimateSubTasks: 300000, isNotifyWhenTimeEstimateExceeded: false, isAutoStartNextTask: true, isTrackingReminderEnabled: true, isTrackingReminderShowOnMobile: true, trackingReminderMinTime: 0, isTrackingReminderNotify: true, isTrackingReminderFocusWindow: true }],
   ["reminderDefaults", { isCountdownBannerEnabled: false, countdownDuration: 0, defaultTaskRemindOption: "DoNotRemind", isFocusWindow: true }],
+  ["misc", { startOfNextDayTime: "04:30" }],
+  ["localization", { firstDayOfWeek: 0, dateTimeLocale: "zh-cn" }],
+  ["appFeatures", { isBoardsEnabled: false, isHabitsEnabled: true, isFocusModeEnabled: true }],
 ]) {
   test(`update ${section} sends scoped expected values and verifies every projected field`, async () => {
     const f = await setup();
@@ -245,10 +254,13 @@ test("preference transport errors never reflect raw secrets or malformed codes",
       f.state.error = Object.assign(new Error(`Authorization: Bearer ${secret}`), { code, outcomeUnknown });
       const result = await f.call(action === "get" ? { action, section: "sound" } : edit());
       const safeCode = ["SP_BRIDGE_TIMEOUT", "SP_PREFERENCES_CONFLICT"].includes(code) ? code : "SP_BRIDGE_ERROR";
-      assert.equal(result.code, safeCode); assert.equal(result.outcomeUnknown, outcomeUnknown);
+      assert.equal(result.code, safeCode);
+      // 写后读回也可能返回冲突；只有未带 outcomeUnknown 的拒绝才能保证未写入。
+      assert.equal(result.outcomeUnknown, outcomeUnknown);
       assert.equal(f.state.calls.length, 1); assert.equal(f.state.errors.length, 1);
       assert.ok(f.state.errors[0] instanceof SpError);
-      assert.equal(f.state.errors[0].message, "SP 偏好设置请求未能确认完成。请先重新读取当前设置，不要自动重试更新。");
+      // 这条用例守的是「不泄露原始错误」，文案本身按错误码分流，见下面两条专门用例。
+      assert.ok(f.state.errors[0].message.length > 0);
       assert.doesNotMatch(JSON.stringify(result) + JSON.stringify(f.state.errors[0]) + f.state.errors[0].message, /private-preference-token-sentinel|Authorization|Bearer/);
       assert.deepEqual(f.state.settings, defaults);
     }
@@ -313,4 +325,26 @@ test("a lost write reply is not retried and invalidates the pending-task summary
   await readNotice(f.sdk);
   assert.ok(f.state.noticeReads > before);
   resetNoticeCache();
+});
+
+test("an unsupported section is not reported as an unknown outcome", async () => {
+  // SP 19 没有 appFeatures 分区。这是「这个版本没这功能」，不是「写没写进去不知道」。
+  // 混成同一句话会让人以为结果未知，然后去重试——重试也不会成功。
+  const f = await setup();
+  f.state.error = Object.assign(new Error("SP did not return every supported preference"), { code: "SP_PREFERENCES_UNSUPPORTED" });
+  const result = await f.call({ action: "get", section: "appFeatures" });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "SP_PREFERENCES_UNSUPPORTED");
+  assert.equal(result.outcomeUnknown, false);
+  assert.doesNotMatch(result.message, /未能确认完成|不要自动重试/);
+  assert.match(result.message, /SP 20|这个版本|不支持/);
+});
+
+test("a version conflict still tells the user to re-read instead of retrying blindly", async () => {
+  const f = await setup();
+  f.state.error = Object.assign(new Error("Conflict"), { code: "SP_PREFERENCES_CONFLICT" });
+  const result = await f.call(edit());
+  assert.equal(result.code, "SP_PREFERENCES_CONFLICT");
+  assert.match(result.message, /重新读取|再读/);
+  assert.doesNotMatch(result.message, /不要自动重试/);
 });

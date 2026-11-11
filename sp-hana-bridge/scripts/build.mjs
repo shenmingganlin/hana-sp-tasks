@@ -32,7 +32,20 @@ const PLUGIN_MODULES = [
   ["attachments", "src/attachments.mjs", { "../../sp-tasks/lib/attachments-contract.js": "attachmentsContract" }],
   ["keyboardContract", "../sp-tasks/lib/keyboard-contract.js", {}],
   ["keyboard", "src/keyboard.mjs", { "../../sp-tasks/lib/keyboard-contract.js": "keyboardContract" }],
-  ["companion", "src/companion.mjs", { "./preferences.mjs": "preferences", "./counter-control.mjs": "counterControl", "./work-context.mjs": "workContext", "./ui-control.mjs": "uiControl", "./attachments.mjs": "attachments", "./keyboard.mjs": "keyboard" }],
+  ["uiAutomationContract", "../sp-tasks/lib/ui-automation-contract.js", {}],
+  ["uiSelectors", "src/ui-automation/selectors.mjs", {}],
+  ["uiProbe", "src/ui-automation/probe.mjs", {
+    "./selectors.mjs": "uiSelectors",
+    "../../../sp-tasks/lib/ui-automation-contract.js": "uiAutomationContract",
+  }],
+  ["uiDriver", "src/ui-automation/driver.mjs", {}],
+  ["uiCommand", "src/ui-automation/command.mjs", {
+    "../../../sp-tasks/lib/ui-automation-contract.js": "uiAutomationContract",
+    "./probe.mjs": "uiProbe",
+  }],
+  ["projectArchiveContract", "../sp-tasks/lib/project-archive-contract.js", {}],
+  ["orderContract", "../sp-tasks/lib/order-contract.js", {}],
+  ["companion", "src/companion.mjs", { "./preferences.mjs": "preferences", "./counter-control.mjs": "counterControl", "./work-context.mjs": "workContext", "./ui-control.mjs": "uiControl", "./attachments.mjs": "attachments", "./keyboard.mjs": "keyboard", "./ui-automation/command.mjs": "uiCommand", "../../sp-tasks/lib/ui-automation-contract.js": "uiAutomationContract", "../../sp-tasks/lib/project-archive-contract.js": "projectArchiveContract", "../../sp-tasks/lib/order-contract.js": "orderContract" }],
 ];
 
 export async function loadPluginSources() {

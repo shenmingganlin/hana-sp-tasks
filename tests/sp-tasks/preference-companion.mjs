@@ -18,6 +18,8 @@ const config = () => ({
   timeTracking: { defaultEstimate: 0, defaultEstimateSubTasks: 0, isNotifyWhenTimeEstimateExceeded: true, isAutoStartNextTask: false, isTrackingReminderEnabled: false, isTrackingReminderShowOnMobile: false, trackingReminderMinTime: 300000, isTrackingReminderNotify: false, isTrackingReminderFocusWindow: false },
   reminder: { isCountdownBannerEnabled: true, countdownDuration: 600000, defaultTaskRemindOption: "AtStart", isFocusWindow: false, useAlarmStyleReminders: false, notifyOnDueDate: true, dueDateNotificationHour: 9 },
   sync: { accessToken: "never-return" }, misc: { isDisableAnimations: false, isVerticalActionBar: false, isDisableCelebration: true, isShowProductivityTipLonger: false, isShowDueTaskBadge: false, isTrayShowCurrentCountdown: true, startOfNextDay: 4, startOfNextDayTime: "04:00", unsplashApiKey: "never-return", backgroundImageDark: "never-return" },
+  localization: { firstDayOfWeek: 0, dateTimeLocale: "zh-cn", lng: "zh", privateLocale: "never-return" },
+  appFeatures: { isBoardsEnabled: true, isHabitsEnabled: false, isFocusModeEnabled: false, isPlannerEnabled: true, isScheduleDayPanelEnabled: true, isIssuesPanelEnabled: false, isFinishDayEnabled: true, isSyncEnabled: "never-return" },
 });
 
 function setup() {
@@ -57,7 +59,7 @@ for (const section of Object.keys(PREFERENCE_FIELDS)) {
     assert.deepEqual(result, { ok: true, data: { section, settings: f.expected(section) } });
     assert.equal(f.state.attempts, 0);
     assert.equal(f.state.reads, 1);
-    assert.doesNotMatch(JSON.stringify(result), /never-return|startOfNextDay|isSkipPreparation|isPlayTick|tasks|accessToken/);
+    assert.doesNotMatch(JSON.stringify(result), /never-return|startOfNextDay(?!Time)|isSkipPreparation|isPlayTick|tasks|accessToken|lng/);
   });
 }
 
@@ -72,6 +74,9 @@ for (const [section, updates] of [
   ["taskBehavior", { isConfirmBeforeDelete: false, isAutoAddWorkedOnToToday: false, isAutoMarkParentAsDone: true, isTrayShowCurrent: false, isMarkdownFormattingInNotesEnabled: false }],
   ["timeTracking", { defaultEstimate: 1800000, defaultEstimateSubTasks: 300000, isNotifyWhenTimeEstimateExceeded: false, isAutoStartNextTask: true, isTrackingReminderEnabled: true, isTrackingReminderShowOnMobile: true, trackingReminderMinTime: 0, isTrackingReminderNotify: true, isTrackingReminderFocusWindow: true }],
   ["reminderDefaults", { isCountdownBannerEnabled: false, countdownDuration: 0, defaultTaskRemindOption: "DoNotRemind", isFocusWindow: true }],
+  ["misc", { startOfNextDayTime: "04:30" }],
+  ["localization", { firstDayOfWeek: 1, dateTimeLocale: "en-us" }],
+  ["appFeatures", { isBoardsEnabled: false, isHabitsEnabled: true, isFocusModeEnabled: true }],
 ]) {
   test(`${section} update dispatches the exact persistent action, preserves other config and reads back`, async () => {
     const f = setup(), before = clone(f.state.globalConfig), expected = f.expected(section);
@@ -120,8 +125,25 @@ test("unexposed settings are preserved and do not require sending them as expect
   assert.deepEqual(Object.keys(f.state.writes[0].sectionCfg), ["focusModeSound"]);
 });
 
-test("focusDefaults writes the real focusMode section and persistent entity, preserving the legacy sound projection", async () => {
+test("localization fields SP leaves unset are projected as null and can still be set or cleared", async () => {
   const f = setup();
+  // SP 19.3.1 的 DEFAULT_GLOBAL_CONFIG.localization 三个字段都是 undefined；序列化后整个对象为空。
+  f.state.globalConfig.localization = { lng: undefined, dateTimeLocale: undefined, firstDayOfWeek: undefined };
+  const read = await f.run("preferences.list", { section: "localization" });
+  assert.deepEqual(read, { ok: true, data: { section: "localization", settings: { firstDayOfWeek: null, dateTimeLocale: null } } });
+  const set = await f.run("preferences.update", {
+    section: "localization",
+    updates: { firstDayOfWeek: 1, dateTimeLocale: "en-us" },
+    expected: { firstDayOfWeek: null, dateTimeLocale: null },
+  });
+  assert.equal(set.ok, true, JSON.stringify(set));
+  assert.deepEqual(set.data.settings, { firstDayOfWeek: 1, dateTimeLocale: "en-us" });
+  const cleared = await f.update("localization", { firstDayOfWeek: null });
+  assert.equal(cleared.ok, true, JSON.stringify(cleared));
+  assert.equal(f.state.globalConfig.localization.firstDayOfWeek, null);
+});
+
+test("focusDefaults writes the real focusMode section and persistent entity, preserving the legacy sound projection", async () => {  const f = setup();
   const beforeSound = f.expected("focusMode");
   const result = await f.update("focusDefaults", { isShowPreparation: true });
   assert.equal(result.ok, true);

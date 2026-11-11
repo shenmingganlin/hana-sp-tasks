@@ -77,6 +77,8 @@ code {
 .hero-copy { display: grid; gap: 2px; }
 .lede { max-width: 62ch; color: var(--muted); }
 
+[hidden] { display: none !important; }
+
 /* 顶部两块状态 */
 .tiles {
   display: grid;
@@ -344,7 +346,7 @@ code {
 .label { display: block; margin-bottom: 4px; font-weight: 500; }
 .field .hint { display: block; margin-top: 4px; }
 
-.field input, .field textarea {
+.field input, .field textarea, .field select {
   box-sizing: border-box;
   width: 100%;
   min-height: 34px;
@@ -356,7 +358,7 @@ code {
   font: inherit;
 }
 
-.field input:focus-visible, .field textarea:focus-visible {
+.field input:focus-visible, .field textarea:focus-visible, .field select:focus-visible {
   outline: 2px solid var(--accent, currentColor);
   outline-offset: 1px;
 }

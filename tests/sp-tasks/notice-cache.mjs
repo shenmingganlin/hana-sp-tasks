@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readNotice, resetNoticeCache, invalidateNotice } from "../../sp-tasks/lib/notice.js";
-import { localDay, dayRange, shiftDay } from "../../sp-tasks/lib/date.js";
+import { localDay, dayRange, shiftDay, setDayStartMinutes } from "../../sp-tasks/lib/date.js";
 
 const response = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 const deferred = () => {
@@ -115,6 +115,7 @@ test("04:00 invalidates the prior logical day's snapshot even within its TTL", a
     static now() { return clock; }
   };
   try {
+    setDayStartMinutes(240);
     const sdk = fixture({ fetchImpl: async (rawUrl) => response(new URL(rawUrl).pathname === "/tasks" ? [{ id: "x", dueDay: "2026-10-30" }] : null) });
     assert.match(await readNotice(sdk), /今天 1 件/);
     clock += 20000;
@@ -123,6 +124,7 @@ test("04:00 invalidates the prior logical day's snapshot even within its TTL", a
     assert.match(text, /1 件已过期/);
   } finally {
     globalThis.Date = RealDate;
+    setDayStartMinutes(0);
     resetNoticeCache();
   }
 });

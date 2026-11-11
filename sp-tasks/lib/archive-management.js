@@ -347,10 +347,9 @@ export function createTaskManager(sdk, { bridge } = {}) {
               const pendingIds = [];
               for (const entry of entries) {
                 let matches = sameCompletion(completionOf(after.active.tasks.get(entry.item.taskId)), entry.item.original);
-                if (matches) {
-                  try { await restoreSchedule(cfg, entry.item, sync); }
-                  catch (error) { matches = false; sync.failed.push({ id: entry.item.taskId, ...detail(error) }); }
-                }
+                // 完成信息降级不放弃已保存的计划；新排期仍由 restoreSchedule 保护。
+                try { await restoreSchedule(cfg, entry.item, sync); }
+                catch (error) { matches = false; sync.failed.push({ id: entry.item.taskId, ...detail(error) }); }
                 await journal.mark(entry.ref, [entry.item.taskId], matches ? "complete" : "pending", { stage: "completion" });
                 if (!matches) pendingIds.push(entry.item.taskId);
               }

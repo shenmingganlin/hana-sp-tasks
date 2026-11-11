@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { BRIDGE_PORT, BRIDGE_PROTOCOL, BRIDGE_READY, BRIDGE_AUTH_FILE, HttpError, bad, keys, text, validateCommand, validateResult } from "../lib/bridge-protocol.js";
+import { BRIDGE_PORT, BRIDGE_PROTOCOL, BRIDGE_READY, BRIDGE_AUTH_FILE, HttpError, bad, isReadOp, keys, text, validateCommand, validateResult } from "../lib/bridge-protocol.js";
+import { ATTACHMENT_TITLE_LIMIT } from "../lib/attachments-contract.js";
 const METHODS = new Map([
   ["/internal/status", ["GET"]],
   ["/internal/execute", ["POST"]],
@@ -12,7 +13,7 @@ const METHODS = new Map([
   ["/plugin/poll", ["GET", "POST"]],
   ["/plugin/result", ["POST"]],
 ]);
-const writing = (op) => !op.endsWith(".list");
+const writing = (op) => !isReadOp(op);
 const failure = (code, message, outcomeUnknown = false) => ({ ok: false, error: { code, message }, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) });
 const success = (data) => ({ ok: true, data });
 
@@ -26,6 +27,22 @@ function jsonResponse(res, status, value) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(value));
 }
+/**
+ * 文件附件只记录路径元数据，不解析或探测目标：看似本机的绝对路径也可能
+ * 经重解析点或映射盘访问网络。是否可用只在用户主动从 SP 打开时确认。
+ */
+function attachmentBasename(value) {
+  const parts = value.split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+function prepareAttachmentCommand(op, args) {
+  if (op !== "attachments.add" || args.kind !== "file") return args;
+  if (Object.hasOwn(args, "title")) return args;
+  const title = attachmentBasename(args.path);
+  if (!title || title.length > ATTACHMENT_TITLE_LIMIT) throw new HttpError(400, "SP_ATTACHMENT_PATH_INVALID", "The file name cannot be used as an attachment title.");
+  return { ...args, title };
+}
+
 async function readJson(req, maxBytes) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] || "")) throw new HttpError(415, "SP_BRIDGE_CONTENT_TYPE", "Use application/json.");
   const length = req.headers["content-length"];
@@ -174,7 +191,12 @@ export async function createBridgeServer({
     }
     if (url.pathname === "/plugin/result") { jsonResponse(res, 200, report(input)); return; }
     keys(input, ["op", "args"]);
-    validateCommand(input.op, input.args); expireCommands();
+    // 路径只作字符串校验和标题补全；不得访问文件系统解析重解析点或映射盘。
+    validateCommand(input.op, input.args);
+    input.args = prepareAttachmentCommand(input.op, input.args);
+    // A caller that left while its request body was read must never enter the queue.
+    if (req.aborted || res.destroyed || res.writableEnded) return;
+    expireCommands();
     if ([...commands.values()].filter((command) => !command.settled).length >= maxPending) throw new HttpError(429, "SP_BRIDGE_BUSY", "Bridge command queue is full.");
     const command = { id: randomUUID(), op: input.op, args: input.args, expiresAt: Date.now() + executeTimeoutMs, delivered: false, settled: false, res };
     commands.set(command.id, command); command.timer = setTimeout(() => timeout(command), executeTimeoutMs);

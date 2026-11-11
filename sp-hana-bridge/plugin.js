@@ -3,16 +3,18 @@
 "use strict";
 const { PREFERENCE_SECTIONS, PREFERENCE_CONFIG_SECTIONS, PREFERENCE_MINIMUM_VERSIONS, PREFERENCE_FIELDS, PREFERENCE_PROPERTIES, validatePreferenceCommand, projectPreferences } = (() => {
 // Shared by Hana and the SP plugin. No platform APIs or SP defaults belong here.
-const PREFERENCE_SECTIONS = Object.freeze(["sound", "focusMode", "schedule", "pomodoro", "focusDefaults", "takeABreak", "display", "taskBehavior", "timeTracking", "reminderDefaults"]);
+const PREFERENCE_SECTIONS = Object.freeze(["sound", "focusMode", "schedule", "pomodoro", "focusDefaults", "takeABreak", "display", "taskBehavior", "timeTracking", "reminderDefaults", "misc", "localization", "appFeatures"]);
 const PREFERENCE_CONFIG_SECTIONS = Object.freeze({
   sound: "sound", focusMode: "focusMode", schedule: "schedule",
   pomodoro: "pomodoro", focusDefaults: "focusMode", takeABreak: "takeABreak",
   display: "misc", taskBehavior: "tasks", timeTracking: "timeTracking", reminderDefaults: "reminder",
+  misc: "misc", localization: "localization", appFeatures: "appFeatures",
 });
 const PREFERENCE_MINIMUM_VERSIONS = Object.freeze({
   sound: "0.3.0", focusMode: "0.3.0", schedule: "0.3.0",
   pomodoro: "0.4.0", focusDefaults: "0.4.0", takeABreak: "0.4.0",
   display: "0.5.0", taskBehavior: "0.5.0", timeTracking: "0.5.0", reminderDefaults: "0.5.0",
+  misc: "0.7.0", localization: "0.7.0", appFeatures: "0.7.0",
 });
 const PREFERENCE_FIELDS = Object.freeze({
   sound: Object.freeze(["volume", "isIncreaseDoneSoundPitch", "doneSound", "breakReminderSound", "trackTimeSound"]),
@@ -25,6 +27,14 @@ const PREFERENCE_FIELDS = Object.freeze({
   taskBehavior: Object.freeze(["isConfirmBeforeDelete", "isAutoAddWorkedOnToToday", "isAutoMarkParentAsDone", "isTrayShowCurrent", "isMarkdownFormattingInNotesEnabled"]),
   timeTracking: Object.freeze(["defaultEstimate", "defaultEstimateSubTasks", "isNotifyWhenTimeEstimateExceeded", "isAutoStartNextTask", "isTrackingReminderEnabled", "isTrackingReminderShowOnMobile", "trackingReminderMinTime", "isTrackingReminderNotify", "isTrackingReminderFocusWindow"]),
   reminderDefaults: Object.freeze(["isCountdownBannerEnabled", "countdownDuration", "defaultTaskRemindOption", "isFocusWindow"]),
+  // 只写 startOfNextDayTime；startOfNextDay 由 SP 从时刻派生（还可能是 4.5 这种小数），不作为独立字段。
+  misc: Object.freeze(["startOfNextDayTime"]),
+  // 不写 lng：改界面语言会让依赖文本的界面自动化选择器失效，也会改变用户界面。
+  localization: Object.freeze(["firstDayOfWeek", "dateTimeLocale"]),
+  appFeatures: Object.freeze([
+    "isBoardsEnabled", "isHabitsEnabled", "isFocusModeEnabled", "isPlannerEnabled",
+    "isScheduleDayPanelEnabled", "isIssuesPanelEnabled", "isFinishDayEnabled",
+  ]),
 });
 const preferenceSounds = Object.freeze([null, "ding-small-bell.mp3", "copper-bell-ding.mp3", "done1.mp3", "done2.mp3", "done3.mp3", "done4.mp3", "done5.mp3", "done6.mp3", "done7.mp3"]);
 const PREFERENCE_PROPERTIES = Object.freeze({
@@ -79,6 +89,17 @@ const PREFERENCE_PROPERTIES = Object.freeze({
   isCountdownBannerEnabled: { type: "boolean", description: "Enables the advance countdown banner for existing task reminders. Disabling does not cancel task reminders or guarantee immediate dismissal of an already-visible banner." },
   countdownDuration: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Milliseconds before a task's reminder time during which its advance countdown banner can appear. Zero gives no advance countdown window; the reminder at its scheduled time remains enabled." },
   defaultTaskRemindOption: { type: "string", enum: ["DoNotRemind", "AtStart", "m5", "m10", "m15", "m30", "h1"], description: "Default choice for SP scheduling flows that use defaults, including its scheduling dialog and short syntax: no reminder, at start, or 5/10/15/30/60 minutes before. Does not rewrite existing task or repeat-rule reminders, and explicit API scheduling need not use this default." },
+  startOfNextDayTime: { type: "string", pattern: "^(?:[01]?\\d|2[0-3]):[0-5]\\d$", description: "Clock time a day starts for SP, in HH:MM. Task Desk adopts the same boundary for 今天/过期 so the two apps cannot disagree. Midnight is 00:00. SP derives its numeric startOfNextDay from this string; that derived field is not writable here." },
+  firstDayOfWeek: { type: "integer", minimum: 0, maximum: 6, nullable: true, description: "First day of the week for SP calendars: 0 is Sunday through 6 is Saturday; null clears it and SP falls back to its own default. Changing it does not reschedule any task." },
+  // SP 19.3.1 只接受它自己的小写白名单（en-us、zh-cn…）；大写的 en-US 会写出 SP 自己校验不过的配置。
+  dateTimeLocale: { type: "string", enum: Object.freeze(["ro-md", "ar", "de", "cs", "en", "es", "fa", "fi", "fr", "hr", "id", "it", "ja", "ko", "nl", "nb", "pl", "pt", "pt-br", "ru", "sk", "sv", "tr", "uk", "zh", "zh-tw", "ro", "vi", "en-gb", "en-us", "tr-tr", "de-de", "fr-fr", "es-es", "it-it", "ru-ru", "zh-cn", "ja-jp", "ko-kr", "cs-cz", "sk-sk", "uk-ua", "ro-ro", "pl-pl"]), nullable: true, description: "Locale tag SP uses for date and time formatting, lowercase, for example en-us or zh-cn; null clears it. Display only; it does not change the interface language, and SP rejects tags outside its own list." },
+  isBoardsEnabled: { type: "boolean", description: "Shows or hides the boards feature in SP. Does not create, delete or reconfigure any board." },
+  isHabitsEnabled: { type: "boolean", description: "Shows or hides habits in SP. Turning it off leaves existing habit data and counters untouched." },
+  isFocusModeEnabled: { type: "boolean", description: "Shows or hides Pomodoro focus mode. It does not start, pause or cancel a session; a running session is unaffected." },
+  isPlannerEnabled: { type: "boolean", description: "Shows or hides the planner page in SP. Existing scheduled tasks are preserved." },
+  isScheduleDayPanelEnabled: { type: "boolean", description: "Shows or hides the schedule-day panel in the SP day view. Layout only." },
+  isIssuesPanelEnabled: { type: "boolean", description: "Shows or hides the issues panel in SP. Does not change any task or provider connection." },
+  isFinishDayEnabled: { type: "boolean", description: "Shows or hides SP's finish-day flow. It does not finish a day or move unfinished tasks." },
 });
 
 function preferenceError(code, message) {
@@ -91,6 +112,10 @@ function preferenceSection(section) {
 }
 function preferenceValue(key, value) {
   const schema = PREFERENCE_PROPERTIES[key];
+  // SP 自己就用 null 表示「没设过」（localization 三个字段默认就是 null/undefined），
+  // 所以可空字段必须接受 null，否则从未配置过的机器永远写不进也读不出。
+  // 已有的枚举字段（doneSound 等）本来就把 null 写在 enum 里，这里一并承认。
+  if (value === null) return schema.nullable === true || Array.isArray(schema.enum) && schema.enum.includes(null);
   if (schema.enum) return schema.enum.includes(value);
   if (schema.type === "boolean") return typeof value === "boolean";
   if (schema.type === "integer") return Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum;
@@ -124,10 +149,18 @@ function validatePreferenceCommand(op, args) {
 
 function projectPreferences(section, value) {
   const fields = preferenceSection(section);
-  if (!preferenceRecord(value) || fields.some((key) => !Object.hasOwn(value, key) || !preferenceValue(key, value[key]))) {
+  if (!preferenceRecord(value)) preferenceError("SP_PREFERENCES_UNSUPPORTED", "SP did not return every supported preference with a valid type. No defaults were guessed.");
+  // 可空字段在 SP 里可能整个键都不存在（默认值就是 undefined，序列化后消失），按 null 投影；
+  // 不可空字段缺失仍然报不支持，绝不猜默认值。
+  const present = (key) => Object.hasOwn(value, key) || PREFERENCE_PROPERTIES[key].nullable === true;
+  const read = (key) => {
+    const raw = Object.hasOwn(value, key) ? value[key] : undefined;
+    return raw === undefined && PREFERENCE_PROPERTIES[key].nullable === true ? null : raw;
+  };
+  if (fields.some((key) => !present(key) || !preferenceValue(key, read(key)))) {
     preferenceError("SP_PREFERENCES_UNSUPPORTED", "SP did not return every supported preference with a valid type. No defaults were guessed.");
   }
-  return Object.fromEntries(fields.map((key) => [key, value[key]]));
+  return Object.fromEntries(fields.map((key) => [key, read(key)]));
 }
 
 return { PREFERENCE_SECTIONS, PREFERENCE_CONFIG_SECTIONS, PREFERENCE_MINIMUM_VERSIONS, PREFERENCE_FIELDS, PREFERENCE_PROPERTIES, validatePreferenceCommand, projectPreferences };
@@ -384,10 +417,11 @@ async function executeUiControl(api, op, args, { write, fail }) {
 
 return { executeUiControl };
 })();
-const { ATTACHMENT_OPS, ATTACHMENT_URL_LIMIT, ATTACHMENT_TITLE_LIMIT, ATTACHMENT_COUNT_LIMIT, ATTACHMENT_BYTES_LIMIT, attachmentExactId, attachmentRevisionValid, normalizeAttachmentUrl, validateAttachmentCommand, projectAttachmentSnapshot } = (() => {
+const { ATTACHMENT_OPS, ATTACHMENT_URL_LIMIT, ATTACHMENT_PATH_LIMIT, ATTACHMENT_TITLE_LIMIT, ATTACHMENT_COUNT_LIMIT, ATTACHMENT_BYTES_LIMIT, attachmentExactId, attachmentRevisionValid, normalizeAttachmentUrl, normalizeAttachmentFilePath, validateAttachmentCommand, projectAttachmentSnapshot } = (() => {
 // Shared by Hana and the SP plugin. URLs are attachment metadata, never fetched.
 const ATTACHMENT_OPS = Object.freeze(["attachments.list", "attachments.add", "attachments.remove"]);
 const ATTACHMENT_URL_LIMIT = 4096;
+const ATTACHMENT_PATH_LIMIT = 4096;
 const ATTACHMENT_TITLE_LIMIT = 1000;
 const ATTACHMENT_COUNT_LIMIT = 1000;
 const ATTACHMENT_BYTES_LIMIT = 256 * 1024;
@@ -406,39 +440,91 @@ function normalizeAttachmentUrl(value) {
   return url.href;
 }
 
+/**
+ * 文件附件的路径只校验形态；桥接和插件都不解析或探测文件系统目标。
+ * 即使绝对路径没有 UNC 前缀，也可能经重解析点或映射盘访问网络。
+ * 这里只存元数据，存在性、文件类型、大小和可读性不作保证。
+ * 这里拒绝相对路径、UNC 和控制字符，避免把一个含糊的字符串写进 SP。
+ */
+const attachmentUncLike = (value) => {
+  const trimmed = value.trim();
+  return trimmed.length >= 2 && (trimmed[0] === "/" || trimmed[0] === "\\") && (trimmed[1] === "/" || trimmed[1] === "\\");
+};
+function normalizeAttachmentFilePath(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > ATTACHMENT_PATH_LIMIT ||
+      value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value) ||
+      // UNC 必须两种斜杠都挡：`//host/share` 在 Windows 上同样是网络路径。
+      // 只挡 `\\` 会留下网络路径元数据——SP 自己的
+      // isPathSafeToOpen 也是把 "/" 和 "\\" 一起算作 UNC 的。
+      attachmentUncLike(value) ||
+      // 尾部分隔符会让插件的 basename 变成空串（`C:\a\b.pdf\` 拆开最后一节是 ""），
+      // 于是补不出标题、附件显示空白，所以必须在形态层挡掉。
+      /[\\/]$/.test(value) ||
+      !(/^[A-Za-z]:[\\/]/.test(value) || value.startsWith("/"))) {
+    attachmentError("SP_BAD_INPUT", "path must be an absolute file path without a UNC prefix, trailing separator or control characters.");
+  }
+  return value;
+}
+
 function validateAttachmentCommand(op, args) {
   if (!ATTACHMENT_OPS.includes(op) || !attachmentRecord(args)) attachmentError("SP_BAD_INPUT", "Unsupported attachment operation or arguments.");
-  const allowed = op === "attachments.list" ? ["taskId"] : op === "attachments.add" ? ["taskId", "url", "title", "expectedRevision"] : ["taskId", "attachmentId", "expectedRevision"];
+  // includeFiles 是宿主声明「我认识 FILE 行」的开关。0.8.0 扩展可能先于 0.13.0
+  // 任务台装到机器上，而旧宿主把 FILE 行当成整份快照无效；没有这个开关时插件只能
+  // 回链接视图，否则装了新扩展反而让链接附件一起失效。
+  const allowed = op === "attachments.list" ? ["taskId", "includeFiles"]
+    : op === "attachments.add" ? ["taskId", "kind", "url", "path", "title", "expectedRevision", "includeFiles"]
+    : ["taskId", "attachmentId", "expectedRevision", "includeFiles"];
   const unknown = Object.keys(args).filter((key) => !allowed.includes(key));
   if (unknown.length) attachmentError("SP_BAD_INPUT", `Unexpected attachment argument: ${unknown.join(", ")}.`);
   if (!Object.hasOwn(args, "taskId") || !attachmentExactId(args.taskId)) attachmentError("SP_BAD_INPUT", "taskId must be an exact active task ID, not a path.");
-  if (op === "attachments.list") return { taskId: args.taskId };
+  if (Object.hasOwn(args, "includeFiles") && typeof args.includeFiles !== "boolean") attachmentError("SP_BAD_INPUT", "includeFiles must be a boolean.");
+  const includeFiles = args.includeFiles === true;
+  if (op === "attachments.list") return { taskId: args.taskId, ...(includeFiles ? { includeFiles } : {}) };
   if (!Object.hasOwn(args, "expectedRevision") || !attachmentRevisionValid(args.expectedRevision)) attachmentError("SP_BAD_INPUT", "expectedRevision must be the complete revision just returned by list.");
   if (op === "attachments.remove") {
-    if (!Object.hasOwn(args, "attachmentId") || !attachmentExactId(args.attachmentId)) attachmentError("SP_BAD_INPUT", "attachmentId must be an exact link attachment ID.");
-    return { taskId: args.taskId, attachmentId: args.attachmentId, expectedRevision: args.expectedRevision };
+    if (!Object.hasOwn(args, "attachmentId") || !attachmentExactId(args.attachmentId)) attachmentError("SP_BAD_INPUT", "attachmentId must be an exact link or file attachment ID.");
+    return { taskId: args.taskId, attachmentId: args.attachmentId, expectedRevision: args.expectedRevision, ...(includeFiles ? { includeFiles } : {}) };
   }
-  const url = normalizeAttachmentUrl(args.url);
+  // kind 缺省仍是 link：0.5.0 起的调用方只传 url，不能因为新增文件附件而失效。
+  const kind = Object.hasOwn(args, "kind") ? args.kind : "link";
+  if (kind !== "link" && kind !== "file") attachmentError("SP_BAD_INPUT", "kind must be link or file.");
   if (Object.hasOwn(args, "title") && (typeof args.title !== "string" || args.title.length > ATTACHMENT_TITLE_LIMIT || /[\u0000-\u001f\u007f]/.test(args.title))) attachmentError("SP_BAD_INPUT", "title must be a single-line string of at most 1000 characters.");
-  return { taskId: args.taskId, url, ...(Object.hasOwn(args, "title") ? { title: args.title } : {}), expectedRevision: args.expectedRevision };
+  const title = Object.hasOwn(args, "title") ? { title: args.title } : {};
+  // 只有文件附件才把 kind 放到线上。0.5.0–0.7.0 的插件把 add 的参数集合写死成
+  // taskId/url/title/expectedRevision，多一个 kind 就会整条拒绝；缺省 link 必须
+  // 保持旧形状，否则没升级扩展的用户连链接附件都用不了。
+  if (kind === "link") {
+    if (Object.hasOwn(args, "path")) attachmentError("SP_BAD_INPUT", "A link attachment takes url, not path.");
+    return { taskId: args.taskId, url: normalizeAttachmentUrl(args.url), ...title, expectedRevision: args.expectedRevision, ...(includeFiles ? { includeFiles } : {}) };
+  }
+  if (Object.hasOwn(args, "url")) attachmentError("SP_BAD_INPUT", "A file attachment takes path, not url.");
+  // 文件附件必然要求 includeFiles：0.7.0 及更早的插件不认识 kind，这里带上也无害，
+  // 但宿主只在扩展 >= 0.8.0 时才会发这条命令。
+  return { taskId: args.taskId, kind: "file", path: normalizeAttachmentFilePath(args.path), ...title, expectedRevision: args.expectedRevision, includeFiles: true };
 }
 
 function projectAttachmentSnapshot(value) {
   if (!attachmentRecord(value) || !attachmentExactId(value.taskId) || !attachmentRevisionValid(value.revision) || !Array.isArray(value.attachments) || !Number.isSafeInteger(value.totalCount) || value.totalCount < 0 || value.totalCount > ATTACHMENT_COUNT_LIMIT || !Number.isSafeInteger(value.otherCount) || value.otherCount < 0 || value.otherCount + value.attachments.length !== value.totalCount) attachmentError("SP_ATTACHMENT_BAD_STATE", "SP did not return a complete attachment snapshot.");
   const seen = new Set();
   const attachments = value.attachments.map((row) => {
-    if (!attachmentRecord(row) || !attachmentExactId(row.id) || seen.has(row.id) || row.type !== "LINK" || Object.hasOwn(row, "title") && (typeof row.title !== "string" || row.title.length > ATTACHMENT_TITLE_LIMIT || /[\u0000-\u001f\u007f]/.test(row.title))) attachmentError("SP_ATTACHMENT_BAD_STATE", "SP did not return valid, unambiguous link attachments.");
+    if (!attachmentRecord(row) || !attachmentExactId(row.id) || seen.has(row.id) ||
+        (row.type !== "LINK" && row.type !== "FILE") ||
+        Object.hasOwn(row, "title") && (typeof row.title !== "string" || row.title.length > ATTACHMENT_TITLE_LIMIT || /[\u0000-\u001f\u007f]/.test(row.title))) attachmentError("SP_ATTACHMENT_BAD_STATE", "SP did not return valid, unambiguous link or file attachments.");
+    seen.add(row.id);
+    const title = Object.hasOwn(row, "title") ? { title: row.title } : {};
+    // 文件行只暴露 id 和标题：本地路径是设备隐私，0.5.0 起就明确不外泄。
+    // 删除按 id 精确匹配，不需要把路径回传给模型。
+    if (row.type === "FILE") return { id: row.id, type: "FILE", ...title };
     let url;
     try { url = normalizeAttachmentUrl(row.url); }
     catch { attachmentError("SP_ATTACHMENT_BAD_STATE", "SP returned an unsupported attachment URL."); }
     if (url !== row.url) attachmentError("SP_ATTACHMENT_BAD_STATE", "SP did not return a normalized attachment URL.");
-    seen.add(row.id);
-    return { id: row.id, type: "LINK", url, ...(Object.hasOwn(row, "title") ? { title: row.title } : {}) };
+    return { id: row.id, type: "LINK", url, ...title };
   });
   return { taskId: value.taskId, attachments, revision: value.revision, totalCount: value.totalCount, otherCount: value.otherCount };
 }
 
-return { ATTACHMENT_OPS, ATTACHMENT_URL_LIMIT, ATTACHMENT_TITLE_LIMIT, ATTACHMENT_COUNT_LIMIT, ATTACHMENT_BYTES_LIMIT, attachmentExactId, attachmentRevisionValid, normalizeAttachmentUrl, validateAttachmentCommand, projectAttachmentSnapshot };
+return { ATTACHMENT_OPS, ATTACHMENT_URL_LIMIT, ATTACHMENT_PATH_LIMIT, ATTACHMENT_TITLE_LIMIT, ATTACHMENT_COUNT_LIMIT, ATTACHMENT_BYTES_LIMIT, attachmentExactId, attachmentRevisionValid, normalizeAttachmentUrl, normalizeAttachmentFilePath, validateAttachmentCommand, projectAttachmentSnapshot };
 })();
 const { executeAttachments } = (() => {
 
@@ -484,11 +570,32 @@ function attachmentRaw(raw, fail) {
   return [...raw];
 }
 
-function attachmentLinks(raw) {
+/**
+ * 去重键：同一个文件的不同写法必须归一到同一个键，否则能反复挂同一份。
+ * 处理的是字符串层面就能确定等价的那几种：分隔符方向、重复分隔符、`.` 段。
+ * 刻意不做 `..` 折叠——那需要知道路径是否指向目录，只在字符串上猜会算错。
+ * 大小写只对盘符路径折叠（Windows 不敏感）；POSIX 上大小写是有效区分。
+ */
+function attachmentFileKey(value) {
+  const slashed = value.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  const segments = slashed.split("/");
+  const folded = segments.filter((segment, index) => !(segment === "." && index > 0));
+  const joined = folded.join("/");
+  return /^[A-Za-z]:\//.test(joined) ? joined.toLowerCase() : joined;
+}
+
+/**
+ * 可编辑集合。`includeFiles` 由宿主显式声明：0.8.0 扩展可能先于 0.13.0 任务台被装上
+ * （或任务台被回滚），而 0.12.2 及更早的宿主把 FILE 行当成整份快照无效——那时插件
+ * 只能回链接视图，让文件行留在 otherCount 里，否则装了新扩展反而连链接附件都用不了。
+ */
+function attachmentEditable(raw, includeFiles) {
   const counts = new Map();
   for (const row of raw) if (typeof row.id === "string") counts.set(row.id, (counts.get(row.id) || 0) + 1);
   return raw.flatMap((row) => {
-    if (row.type !== "LINK" || !attachmentExactId(row.id) || counts.get(row.id) !== 1 || row.title !== undefined && (row.title.length > ATTACHMENT_TITLE_LIMIT || /[\u0000-\u001f\u007f]/.test(row.title))) return [];
+    if (!["LINK", "FILE"].includes(row.type) || !attachmentExactId(row.id) || counts.get(row.id) !== 1 || row.title !== undefined && (row.title.length > ATTACHMENT_TITLE_LIMIT || /[\u0000-\u001f\u007f]/.test(row.title))) return [];
+    // 文件行不回传 path：本地路径是设备隐私。删除按 id 精确匹配。
+    if (row.type === "FILE") return includeFiles ? [{ id: row.id, type: "FILE", ...(row.title !== undefined ? { title: row.title } : {}) }] : [];
     let url;
     try { url = normalizeAttachmentUrl(row.path); }
     catch { return []; }
@@ -505,14 +612,14 @@ async function attachmentDigest(json, fail) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function attachmentNewId(raw, fail) {
+function attachmentNewId(raw, fail, kind = "link") {
   let suffix;
   try {
     if (typeof globalThis.crypto?.randomUUID === "function") suffix = globalThis.crypto.randomUUID();
     else if (typeof globalThis.crypto?.getRandomValues === "function") suffix = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   } catch { return fail("SP_ATTACHMENT_UNSUPPORTED", "Secure attachment ID generation is unavailable."); }
   if (typeof suffix !== "string" || !/^[a-fA-F0-9-]{32,36}$/.test(suffix)) return fail("SP_ATTACHMENT_UNSUPPORTED", "Secure attachment ID generation is unavailable.");
-  const id = `hana-link-${suffix}`;
+  const id = (kind === "file" ? "hana-file-" : "hana-link-") + suffix;
   if (raw.some((row) => row.id === id)) return fail("SP_ATTACHMENT_ID_COLLISION", "The generated attachment ID already exists. No attachment was added.");
   return id;
 }
@@ -533,8 +640,10 @@ async function executeAttachments(api, op, args, { write, fail }) {
     const raw = attachmentRaw(task.attachments, fail);
     return { raw, json: attachmentJson(raw, fail) };
   };
+  // 文件附件必然是宿主显式要的；否则按链接视图返回。
+  const includeFiles = input.includeFiles === true || input.kind === "file";
   const project = async (snapshot) => {
-    const attachments = attachmentLinks(snapshot.raw);
+    const attachments = attachmentEditable(snapshot.raw, includeFiles);
     return { taskId: input.taskId, attachments, revision: await attachmentDigest(snapshot.json, fail), totalCount: snapshot.raw.length, otherCount: snapshot.raw.length - attachments.length };
   };
   const before = await read(), current = await project(before);
@@ -542,16 +651,23 @@ async function executeAttachments(api, op, args, { write, fail }) {
   if (current.revision !== input.expectedRevision) return fail("SP_ATTACHMENT_CONFLICT", "Attachments changed after they were read. List them again before deciding whether to retry.");
   let attachmentId, desired;
   if (op === "attachments.add") {
-    const duplicates = before.raw.filter((row) => { if (row.type !== "LINK") return false; try { return normalizeAttachmentUrl(row.path) === input.url; } catch { return false; } });
-    if (duplicates.length) return fail("SP_ATTACHMENT_DUPLICATE", "A link with the same normalized URL already exists. List attachments to identify it; no duplicate was added.");
-    attachmentId = attachmentNewId(before.raw, fail);
-    desired = [...before.raw, { id: attachmentId, type: "LINK", path: input.url, ...(Object.hasOwn(input, "title") ? { title: input.title } : {}), icon: "bookmark" }];
+    if (input.kind === "file") {
+      const duplicates = before.raw.filter((row) => row.type === "FILE" && typeof row.path === "string" && attachmentFileKey(row.path) === attachmentFileKey(input.path));
+      if (duplicates.length) return fail("SP_ATTACHMENT_DUPLICATE", "A file with the same path already exists. List attachments to identify it; no duplicate was added.");
+      attachmentId = attachmentNewId(before.raw, fail, "file");
+      desired = [...before.raw, { id: attachmentId, type: "FILE", path: input.path, ...(Object.hasOwn(input, "title") ? { title: input.title } : {}), icon: "attachment" }];
+    } else {
+      const duplicates = before.raw.filter((row) => { if (row.type !== "LINK") return false; try { return normalizeAttachmentUrl(row.path) === input.url; } catch { return false; } });
+      if (duplicates.length) return fail("SP_ATTACHMENT_DUPLICATE", "A link with the same normalized URL already exists. List attachments to identify it; no duplicate was added.");
+      attachmentId = attachmentNewId(before.raw, fail);
+      desired = [...before.raw, { id: attachmentId, type: "LINK", path: input.url, ...(Object.hasOwn(input, "title") ? { title: input.title } : {}), icon: "bookmark" }];
+    }
     attachmentRaw(desired, fail);
   } else {
     attachmentId = input.attachmentId;
     const matched = before.raw.filter((row) => row.id === attachmentId);
     if (matched.length === 0) return { ...current, attachmentId, unchanged: true, verification: "applied-state" };
-    if (matched.length !== 1 || !current.attachments.some((row) => row.id === attachmentId)) return fail("SP_ATTACHMENT_UNSUPPORTED", "Only an unambiguous HTTP or HTTPS LINK attachment can be removed. Other attachment types are preserved.");
+    if (matched.length !== 1 || !current.attachments.some((row) => row.id === attachmentId)) return fail("SP_ATTACHMENT_UNSUPPORTED", "Only an unambiguous link or file attachment can be removed. Other attachment types are preserved.");
     desired = before.raw.filter((row) => row.id !== attachmentId);
   }
   const desiredJson = attachmentJson(desired, fail);
@@ -727,6 +843,258 @@ async function executeKeyboard(api, op, args, { write, fail }) {
 
 return { executeKeyboard };
 })();
+const { UI_AUTOMATION_OPS, READ_OPS, UI_AUTOMATION_ERRORS, UI_VERIFICATION_LEVELS, isReadOp, validateUiAutomationCommand, requireUiAutomation } = (() => {
+// Shared by Hana and the SP plugin. No DOM or SP defaults belong here.
+const UI_AUTOMATION_OPS = Object.freeze(["ui.configure", "ui.probe"]);
+const READ_OPS = Object.freeze(["ui.probe"]);
+const UI_AUTOMATION_ERRORS = Object.freeze({
+  disabled: "SP_UI_DISABLED",
+  unsupported: "SP_UI_UNSUPPORTED",
+  stateMismatch: "SP_UI_STATE_MISMATCH",
+  notFound: "SP_UI_NOT_FOUND",
+  timeout: "SP_UI_TIMEOUT",
+  confirmRequired: "SP_UI_CONFIRM_REQUIRED",
+  partial: "SP_UI_PARTIAL",
+});
+const UI_VERIFICATION_LEVELS = Object.freeze(["verified", "submitted", "unverified", "partial", "outcomeUnknown"]);
+const isReadOp = (op) => typeof op === "string" && (op.endsWith(".list") || READ_OPS.includes(op));
+const OPS = new Set(UI_AUTOMATION_OPS);
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const error = (code, message) => { throw Object.assign(new Error(message), { code }); };
+
+function validateUiAutomationCommand(op, args) {
+  if (!OPS.has(op)) error("SP_BAD_INPUT", "Unsupported UI automation operation.");
+  if (!record(args)) error("SP_BAD_INPUT", "UI automation arguments must be an object.");
+  const keys = Object.keys(args);
+  if (op === "ui.configure") {
+    if (keys.length !== 1 || keys[0] !== "enabled" || typeof args.enabled !== "boolean") {
+      error("SP_BAD_INPUT", "ui.configure requires enabled:boolean.");
+    }
+    return { enabled: args.enabled };
+  }
+  if (keys.length) error("SP_BAD_INPUT", "ui.probe takes no arguments.");
+  return {};
+}
+
+function requireUiAutomation(state) {
+  if (state?.enabled !== true) error(UI_AUTOMATION_ERRORS.disabled, "UI automation is disabled in the Task Desk settings.");
+}
+
+return { UI_AUTOMATION_OPS, READ_OPS, UI_AUTOMATION_ERRORS, UI_VERIFICATION_LEVELS, isReadOp, validateUiAutomationCommand, requireUiAutomation };
+})();
+const { SELECTORS, SELECTOR_GROUPS } = (() => {
+const SELECTORS = Object.freeze({
+  appRoot: { selector: "app-root", fallbacks: [], required: true, testedVersions: ["19.3.1"], group: "core" },
+  focusOverlay: { selector: "focus-mode-overlay", fallbacks: [], required: false, testedVersions: ["19.3.1"], group: "focus" },
+  addTaskBar: { selector: "add-task-bar", fallbacks: [], required: false, testedVersions: ["19.3.1"], group: "layout" },
+  notesPanel: { selector: "task-detail-panel", fallbacks: ["mat-sidenav"], required: false, testedVersions: ["19.3.1"], group: "layout" },
+  // SP 19.3.1 的组件选择器，逐个对 resources/app.asar 里的 @Component({selector}) 核对过：
+  // 习惯页根组件是 habit-page（habit-tracker 只是它内部的行），看板根组件是 boards（board-panel 是面板）。
+  habitsPage: { selector: "habit-page", fallbacks: ["habit-tracker"], required: false, testedVersions: ["19.3.1"], group: "habits" },
+  boardsPage: { selector: "boards", fallbacks: ["board-panel"], required: false, testedVersions: ["19.3.1"], group: "boards" },
+});
+
+const SELECTOR_GROUPS = Object.freeze({
+  core: ["appRoot"],
+  focus: ["focusOverlay"],
+  layout: ["addTaskBar", "notesPanel"],
+  habits: ["habitsPage"],
+  boards: ["boardsPage"],
+});
+
+return { SELECTORS, SELECTOR_GROUPS };
+})();
+const { probeDocument, checkRequiredSelectors } = (() => {
+
+
+
+function resolve(doc, entry) {
+  for (const selector of [entry.selector, ...(entry.fallbacks ?? [])]) {
+    const element = doc?.querySelector?.(selector);
+    if (element) return { found: true, usedSelector: selector };
+  }
+  return { found: false, usedSelector: null };
+}
+
+function probeDocument(doc, appVersion, language) {
+  const selectors = Object.entries(SELECTORS).map(([id, entry]) => {
+    const result = resolve(doc, entry);
+    return {
+      id,
+      selector: entry.selector,
+      fallbacks: [...(entry.fallbacks ?? [])],
+      required: entry.required === true,
+      testedVersions: [...entry.testedVersions],
+      group: entry.group,
+      found: result.found,
+      usedSelector: result.usedSelector,
+    };
+  });
+  const missing = selectors.filter((item) => !item.found).map((item) => item.id);
+  const missingGroups = Object.entries(SELECTOR_GROUPS)
+    .filter(([, ids]) => ids.some((id) => selectors.find((item) => item.id === id)?.required && !selectors.find((item) => item.id === id)?.found))
+    .map(([group]) => group);
+  const supported = typeof appVersion === "string" && selectors.some((item) => item.testedVersions.includes(appVersion));
+  return {
+    appVersion: typeof appVersion === "string" ? appVersion : null,
+    language: typeof language === "string" ? language : null,
+    supported,
+    selectors,
+    missing,
+    missingGroups,
+  };
+}
+
+function checkRequiredSelectors(report, groups = ["core"]) {
+  if (!report || report.supported !== true) {
+    throw Object.assign(new Error(`SP version is not tested: ${report?.appVersion ?? "unknown"}.`), {
+      code: UI_AUTOMATION_ERRORS.unsupported, selectorId: "version", appVersion: report?.appVersion ?? null,
+    });
+  }
+  const missing = (report.selectors ?? []).filter((item) => item.required && groups.includes(item.group) && !item.found);
+  if (missing.length) {
+    throw Object.assign(new Error(`SP page structure is missing: ${missing.map((item) => item.id).join(", ")}.`), {
+      code: UI_AUTOMATION_ERRORS.unsupported, selectorId: missing[0].id, appVersion: report.appVersion,
+    });
+  }
+}
+
+return { probeDocument, checkRequiredSelectors };
+})();
+const { createDriver } = (() => {
+function createDriver(doc) {
+  const find = (selector) => doc?.querySelector?.(selector) ?? null;
+  return {
+    find,
+    click(selector) {
+      const element = find(selector);
+      if (!element || typeof element.click !== "function") return false;
+      element.click();
+      return true;
+    },
+    fill(selector, value) {
+      const element = find(selector);
+      if (!element || typeof value !== "string") return false;
+      element.value = value;
+      element.dispatchEvent?.(new Event("input", { bubbles: true }));
+      return true;
+    },
+    select(selector, value) {
+      const element = find(selector);
+      if (!element || typeof value !== "string") return false;
+      element.value = value;
+      element.dispatchEvent?.(new Event("change", { bubbles: true }));
+      return true;
+    },
+    async waitFor(selector, timeoutMs = 1000) {
+      const started = Date.now();
+      while (Date.now() - started <= timeoutMs) {
+        const element = find(selector);
+        if (element) return element;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return null;
+    },
+    readText(selector) {
+      const element = find(selector);
+      return typeof element?.textContent === "string" ? element.textContent : null;
+    },
+    openMenu(triggerSelector) {
+      return this.click(triggerSelector);
+    },
+    closeDialog() {
+      if (typeof doc?.dispatchEvent !== "function") return false;
+      const event = typeof KeyboardEvent === "function"
+        ? new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+        : new Event("keydown", { bubbles: true });
+      doc.dispatchEvent(event);
+      return true;
+    },
+  };
+}
+
+return { createDriver };
+})();
+const { executeUiAutomation } = (() => {
+
+
+
+async function executeUiAutomation(api, op, args, state, { fail }) {
+  let input;
+  try { input = validateUiAutomationCommand(op, args); }
+  catch (error) { return fail(error.code || "SP_BAD_INPUT", error.message); }
+  if (op === "ui.configure") {
+    state.enabled = input.enabled === true;
+    return { enabled: state.enabled };
+  }
+  // 探测本身是只读的，但仍然受开关约束：关闭时连页面结构都不该看。
+  // 宿主在开关关闭时根本不会发这条命令，这里是第二道闸门。
+  // 用 fail() 而不是直接抛，否则 companion 的 catch 会把它归类成 SP_PLUGIN_ERROR。
+  try { requireUiAutomation(state); }
+  catch (error) { return fail(error.code || UI_AUTOMATION_ERRORS.disabled, error.message); }
+  const stateSnapshot = typeof api.getAppState === "function" ? await api.getAppState().catch(() => null) : null;
+  const report = probeDocument(
+    typeof document === "undefined" ? null : document,
+    api?.cfg?.appVersion,
+    stateSnapshot?.globalConfig?.localization?.lng,
+  );
+  if (op === "ui.probe") return report;
+  checkRequiredSelectors(report, ["core"]);
+  return fail("SP_UI_UNSUPPORTED", "This UI automation command is not implemented yet.");
+}
+
+return { executeUiAutomation };
+})();
+const { validateProjectArchiveCommand } = (() => {
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const error = (message) => { throw Object.assign(new Error(message), { code: "SP_BAD_INPUT" }); };
+// 和 bridge-protocol 的 text() 保持同一套约束：控制字符会让错误信息在日志里错乱，
+// 也让「同一个 ID」在两边看起来不同。
+const exactId = (value) => typeof value === "string" && value.length > 0 && value.length <= 240 && value === value.trim() && value !== "." && value !== ".." && !/[\\/\u0000-\u001f\u007f]/.test(value);
+
+function validateProjectArchiveCommand(args) {
+  if (!record(args)) error("参数必须是对象。");
+  if (Object.keys(args).some((key) => !["projectId", "expectedTitle", "archived"].includes(key))) error("不支持的参数。");
+  if (!exactId(args.projectId)) error("projectId 必须是精确 ID。");
+  if (typeof args.expectedTitle !== "string" || !args.expectedTitle.trim() || args.expectedTitle.length > 240 || /[\u0000-\u001f\u007f]/.test(args.expectedTitle)) error("expectedTitle 必须是非空单行字符串。");
+  if (typeof args.archived !== "boolean") error("archived 必须是布尔值。");
+  return { projectId: args.projectId, expectedTitle: args.expectedTitle, archived: args.archived };
+}
+
+return { validateProjectArchiveCommand };
+})();
+const { ORDER_CONTEXTS, validateOrderCommand } = (() => {
+const ORDER_CONTEXTS = Object.freeze(["project", "task", "backlog", "tag"]);
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const error = (message) => { throw Object.assign(new Error(message), { code: "SP_BAD_INPUT" }); };
+// 和 bridge-protocol 的 text() 保持同一套约束：控制字符会让错误信息在日志里错乱，
+// 也让「同一个 ID」在两边看起来不同。
+const exactId = (value) => typeof value === "string" && value.length > 0 && value.length <= 240 && value === value.trim() && value !== "." && value !== ".." && !/[\\/\u0000-\u001f\u007f]/.test(value);
+
+function validateOrderCommand(op, args) {
+  if (!["taskOrder.list", "taskOrder.update"].includes(op)) error("不支持的排序操作。");
+  if (!record(args)) error("参数必须是对象。");
+  const allowed = op === "taskOrder.list" ? ["contextType", "contextId"] : ["contextType", "contextId", "taskIds", "expectedTaskIds"];
+  if (Object.keys(args).some((key) => !allowed.includes(key))) error("不支持的参数。");
+  if (!ORDER_CONTEXTS.includes(args.contextType)) error("contextType 必须是 project / task / backlog / tag。");
+  if (!exactId(args.contextId)) error("contextId 必须是精确 ID。");
+  if (args.contextType === "tag" && args.contextId === "TODAY") error("TODAY 不能重排。");
+  if (args.contextType === "backlog" && args.contextId === "INBOX_PROJECT") error("收件箱没有积压区。");
+  if (op === "taskOrder.list") return { contextType: args.contextType, contextId: args.contextId };
+  // 收件箱主列表也不能重排：文档、能力目录和其余写入路径都把它当内置对象保护。
+  // 只挡 update；list 仍然可读，否则用户连当前顺序都查不到。
+  if (args.contextType === "project" && args.contextId === "INBOX_PROJECT") error("收件箱的主列表不能重排。");
+  const list = (value) => {
+    if (!Array.isArray(value) || value.length > 200 || new Set(value).size !== value.length || value.some((id) => !exactId(id))) error("taskIds 必须是至多 200 个唯一精确 ID。");
+    return [...value];
+  };
+  const taskIds = list(args.taskIds), expectedTaskIds = list(args.expectedTaskIds);
+  if (taskIds.length !== expectedTaskIds.length || taskIds.some((id) => !expectedTaskIds.includes(id))) error("排序必须保留完整任务集合。");
+  return { contextType: args.contextType, contextId: args.contextId, taskIds, expectedTaskIds };
+}
+
+return { ORDER_CONTEXTS, validateOrderCommand };
+})();
 const { VERSION, PROTOCOL, BRIDGE_URL, BridgeError, createCommandExecutor, parsePairingCode, createBridgeClient, installCompanion } = (() => {
 
 
@@ -735,7 +1103,11 @@ const { VERSION, PROTOCOL, BRIDGE_URL, BridgeError, createCommandExecutor, parse
 
 
 
-const VERSION = "0.6.0";
+
+
+
+
+const VERSION = "0.8.1";
 const PROTOCOL = 1;
 const BRIDGE_URL = "http://127.0.0.1:3877";
 const SECRET_KEY = "hana.local-pairing.v1";
@@ -746,7 +1118,7 @@ const MAX_CACHE_BYTES = 8 * 1048576;
 const COMPLETION_KEYS = ["isDone", "doneOn", "wontDoOn"];
 const MAX_TIMESTAMP = 8640000000000000;
 const PROTECTED = new Set(["INBOX_PROJECT", "TODAY"]);
-const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
+const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "projects.archive", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "ui.configure", "ui.probe", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const record = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 
@@ -989,7 +1361,39 @@ function exactOrder(value) {
   return value.map(id);
 }
 function readOrder(state, contextType, contextId) {
-  const tasks = values(state?.tasks, "tasks"), taskById = new Map(tasks.map((task) => [task.id, task]));
+  const tasks = values(state?.tasks, "tasks");
+  const taskById = new Map(tasks.map((task) => [task.id, task]));
+  if (contextType === "backlog") {
+    const project = values(state?.projects, "projects").find((row) => row.id === contextId);
+    if (!project) fail("SP_NO_PROJECT", "The backlog context does not exist.");
+    if (project.isArchived === true) fail("SP_ARCHIVED_PROJECT", "Restore this project in SP before reordering its backlog.");
+    const mainTaskIds = exactOrder(project.taskIds);
+    const main = new Set(mainTaskIds);
+    for (const taskId of mainTaskIds) {
+      const task = taskById.get(taskId);
+      if (!task || task.projectId !== contextId || task.parentId != null && task.parentId !== "") fail("SP_BAD_STATE", "The main list and task ownership disagree.");
+    }
+    const ordered = exactOrder(project.backlogTaskIds);
+    for (const taskId of ordered) {
+      const task = taskById.get(taskId);
+      if (!task || task.projectId !== contextId || task.parentId != null && task.parentId !== "" || main.has(taskId)) fail("SP_BAD_STATE", "Backlog and task ownership disagree.");
+    }
+    const listed = new Set(ordered);
+    if (tasks.some((task) => task.projectId === contextId && task.parentId == null && !main.has(task.id) && !listed.has(task.id))) fail("SP_BAD_STATE", "The backlog omits an existing task.");
+    return { contextType, contextId, taskIds: ordered, backlogTaskIds: [], mainTaskIds };
+  }
+  if (contextType === "tag") {
+    const tag = values(state?.tags, "tags").find((row) => row.id === contextId);
+    if (!tag) fail("SP_NO_TAG", "The tag order context does not exist.");
+    const ordered = exactOrder(tag.taskIds);
+    const tagMemberIds = tasks.filter((task) => Array.isArray(task.tagIds) && task.tagIds.includes(contextId)).map((task) => task.id).sort();
+    for (const taskId of ordered) {
+      const task = taskById.get(taskId);
+      if (!task || !Array.isArray(task.tagIds) || !task.tagIds.includes(contextId)) fail("SP_BAD_STATE", "Tag order and task membership disagree.");
+    }
+    if (tagMemberIds.some((taskId) => !ordered.includes(taskId))) fail("SP_BAD_STATE", "The tag order omits a task with this tag.");
+    return { contextType, contextId, taskIds: ordered, backlogTaskIds: [], tagMemberIds };
+  }
   const parent = contextType === "project" ? values(state?.projects, "projects").find((row) => row.id === contextId) : taskById.get(contextId);
   if (!parent) fail(contextType === "project" ? "SP_NO_PROJECT" : "SP_NO_TASK", "The task-order context does not exist.");
   if (contextType === "project" && parent.isArchived === true) fail("SP_ARCHIVED_PROJECT", "Restore this project in SP before reordering it.");
@@ -1005,22 +1409,31 @@ function readOrder(state, contextType, contextId) {
   return { contextType, contextId, taskIds: ordered, backlogTaskIds };
 }
 async function manageOrder(api, action, args, write) {
-  only(args, action === "list" ? ["contextType", "contextId"] : ["contextType", "contextId", "taskIds", "expectedTaskIds"]);
-  if (!["project", "task"].includes(args.contextType)) bad("The order context must be project or task.");
-  const contextId = id(args.contextId);
+  let input;
+  try { input = validateOrderCommand(`taskOrder.${action}`, args); }
+  catch (error) { return { ok: false, error: { code: error.code || "SP_BAD_INPUT", message: error.message } }; }
+  const { contextType, contextId } = input;
   let desired, expected;
-  if (action === "update") {
-    desired = exactOrder(args.taskIds); expected = exactOrder(args.expectedTaskIds);
-    if (desired.length !== expected.length || desired.some((taskId) => !expected.includes(taskId))) bad("Reordering must retain every task exactly once.");
-  }
-  requireApi(api, action === "update" ? ["getAppState", "reorderTasks"] : ["getAppState"]);
-  const current = readOrder(await api.getAppState(), args.contextType, contextId);
+  if (action === "update") { desired = input.taskIds; expected = input.expectedTaskIds; }
+  requireApi(api, action === "update"
+    ? contextType === "backlog" ? ["getAppState", "updateProject"]
+      : contextType === "tag" ? ["getAppState", "updateTag"]
+        : ["getAppState", "reorderTasks"]
+    : ["getAppState"]);
+  const current = readOrder(await api.getAppState(), contextType, contextId);
   if (action === "list") return { ok: true, data: current };
   if (JSON.stringify(current.taskIds) === JSON.stringify(desired)) return { ok: true, data: { ...current, unchanged: true } };
   if (JSON.stringify(current.taskIds) !== JSON.stringify(expected)) fail("SP_ORDER_CONFLICT", "Task order changed. Read it again before retrying; no reorder was written.");
-  await write(() => api.reorderTasks(desired, contextId, args.contextType));
-  const after = readOrder(await api.getAppState(), args.contextType, contextId);
-  if (JSON.stringify(after.taskIds) !== JSON.stringify(desired) || JSON.stringify(after.backlogTaskIds) !== JSON.stringify(current.backlogTaskIds)) fail("SP_VERIFY_FAILED", "SP did not confirm the complete task order and unchanged backlog.");
+  if (contextType === "backlog") await write(() => api.updateProject(contextId, { backlogTaskIds: desired }));
+  else if (contextType === "tag") await write(() => api.updateTag(contextId, { taskIds: desired }));
+  else await write(() => api.reorderTasks(desired, contextId, contextType));
+  const after = readOrder(await api.getAppState(), contextType, contextId);
+  if (JSON.stringify(after.taskIds) !== JSON.stringify(desired) ||
+      JSON.stringify(after.backlogTaskIds ?? []) !== JSON.stringify(current.backlogTaskIds ?? []) ||
+      JSON.stringify(after.mainTaskIds ?? []) !== JSON.stringify(current.mainTaskIds ?? []) ||
+      JSON.stringify(after.tagMemberIds ?? []) !== JSON.stringify(current.tagMemberIds ?? [])) {
+    fail("SP_VERIFY_FAILED", "SP did not confirm the complete order and unchanged ownership/membership.");
+  }
   return { ok: true, data: { ...after, unchanged: false } };
 }
 function selectionProjection(task) {
@@ -1130,8 +1543,44 @@ async function manageSelection(api, action, args, write) {
   return { ok: true, data: { selectedTask, unchanged: false } };
 }
 
+async function archiveProject(api, args, write) {
+  let input;
+  try { input = validateProjectArchiveCommand(args); }
+  catch (error) { return { ok: false, error: { code: error.code, message: error.message } }; }
+  if (input.projectId === "INBOX_PROJECT") return { ok: false, error: { code: "SP_PROTECTED_ENTITY", message: "收件箱不能归档。" } };
+  requireApi(api, ["getAppState", "updateProject"]);
+  const read = async () => values((await api.getAppState())?.projects, "projects").find((row) => row.id === input.projectId);
+  const before = await read();
+  if (!before) return { ok: false, error: { code: "SP_NO_PROJECT", message: "找不到这个项目。" } };
+  if (before.title !== input.expectedTitle) return { ok: false, error: { code: "SP_CONFIRMATION_STALE", message: "项目标题与 expectedTitle 不一致，未写入。" } };
+  // 归档已经是目标状态就直接返回。恢复则不能早退：项目可能本来就没归档，
+  // 但还留着上次归档时的完成标记，早退会把「清完成标记」这一步整个跳过。
+  if (input.archived && before.isArchived === true) {
+    return { ok: true, data: { id: input.projectId, isArchived: true, unchanged: true, completionCleared: false } };
+  }
+  let unchanged = true;
+  if (before.isArchived !== input.archived) {
+    // One write only for the archive flag. Never retry this after a transport error.
+    await write(() => api.updateProject(input.projectId, { isArchived: input.archived }));
+    unchanged = false;
+  }
+  let after = await read();
+  if (!after || after.isArchived !== input.archived) fail("SP_VERIFY_FAILED", "SP 未确认项目归档状态，请先查询。");
+  let completionCleared = false;
+  if (!input.archived && (after.isDone === true || after.doneOn != null)) {
+    try {
+      await write(() => api.updateProject(input.projectId, { isDone: false, doneOn: null }));
+    } catch { /* best-effort; verify below */ }
+    after = await read();
+    completionCleared = after?.isDone !== true && after?.doneOn == null;
+    unchanged = false;
+  }
+  return { ok: true, data: { id: input.projectId, isArchived: after.isArchived, unchanged, completionCleared } };
+}
+
 function createCommandExecutor(api) {
   let tail = Promise.resolve();
+  const uiState = { enabled: false };
   async function execute(op, args, isCancelled) {
     let attempted = false;
     let createdId;
@@ -1144,8 +1593,10 @@ function createCommandExecutor(api) {
       if (op.startsWith("counterControl.")) return { ok: true, data: await executeCounterControl(api, op, args, { write, fail }) };
       if (op.startsWith("workContext.")) return { ok: true, data: await executeWorkContext(api, op, args, { write, fail }) };
       if (op === "ui.command") return { ok: true, data: await executeUiControl(api, op, args, { write, fail }) };
+      if (op.startsWith("ui.") && op !== "ui.command") return { ok: true, data: await executeUiAutomation(api, op, args, uiState, { fail }) };
       if (op.startsWith("attachments.")) return { ok: true, data: await executeAttachments(api, op, args, { write, fail }) };
       if (op.startsWith("keyboard.")) return { ok: true, data: await executeKeyboard(api, op, args, { write, fail }) };
+      if (op === "projects.archive") return await archiveProject(api, args, write);
       if (op === "tasks.repairCompletion") return await repairCompletion(api, args, write);
       if (op === "tasks.reparent") return await reparentTask(api, args, write);
       if (op.startsWith("counters.")) return await manageCounters(api, op.split(".")[1], args, write);
@@ -1307,8 +1758,8 @@ function createBridgeClient(api, env = {}) {
     // Reserve the maximum result before executing: receipts for writes are never evicted.
     if (cache.size >= MAX_RECEIPTS || cacheBytes + fingerprintBytes + MAX_RESULT_BYTES + 1024 > MAX_CACHE_BYTES) return { ok: false, error: { code: "SP_SESSION_LIMIT", message: "Reload the plugin after checking pending commands; the session deduplication limit was reached. No operation was executed." } };
     let result = command.expiresAt <= now() ? { ok: false, error: { code: "SP_COMMAND_EXPIRED", message: "Command expired without being executed." } } : await execute(command.op, command.args, () => isCancelled() || command.expiresAt <= now());
-    if (new TextEncoder().encode(JSON.stringify(result)).length > MAX_RESULT_BYTES) result = { ok: false, error: { code: "SP_BRIDGE_RESULT_TOO_LARGE", message: "The result exceeds the bridge limit. No operation was repeated; inspect SP before retrying." }, ...(!command.op.endsWith(".list") ? { outcomeUnknown: true } : {}), ...(result.createdId ? { createdId: result.createdId } : {}) };
-    const cachedResult = command.op.endsWith(".list") ? { ok: false, error: { code: "SP_READ_RESULT_UNAVAILABLE", message: "This read command already finished. Submit a new read command to get current data." } } : result;
+    if (new TextEncoder().encode(JSON.stringify(result)).length > MAX_RESULT_BYTES) result = { ok: false, error: { code: "SP_BRIDGE_RESULT_TOO_LARGE", message: "The result exceeds the bridge limit. No operation was repeated; inspect SP before retrying." }, ...(!isReadOp(command.op) ? { outcomeUnknown: true } : {}), ...(result.createdId ? { createdId: result.createdId } : {}) };
+    const cachedResult = isReadOp(command.op) ? { ok: false, error: { code: "SP_READ_RESULT_UNAVAILABLE", message: "This read command already finished. Submit a new read command to get current data." } } : result;
     cache.set(command.id, { fingerprint, result: cachedResult });
     cacheBytes += fingerprintBytes + new TextEncoder().encode(JSON.stringify(cachedResult)).length + command.id.length * 2 + 128;
     return result;
@@ -1343,7 +1794,7 @@ function createBridgeClient(api, env = {}) {
           commandCheck(command);
           pending = true;
           const result = await consume(command, () => !alive());
-          reportIsWrite = !command.op.endsWith(".list");
+          reportIsWrite = !isReadOp(command.op);
           reportRejected = false;
           report = { clientId, id: command.id, result };
         }

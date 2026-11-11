@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { inflateRawSync } from "node:zlib";
+import { createHash } from "node:crypto";
+import { loadPluginSources, createPluginCode } from "../../sp-hana-bridge/scripts/build.mjs";
+import { validateCompanionZip } from "../../sp-tasks/scripts/companion-zip.mjs";
 import { createCommandExecutor, createBridgeClient, parsePairingCode, installCompanion, BRIDGE_URL, VERSION } from "../../sp-hana-bridge/src/companion.mjs";
 
 globalThis.fetch = async () => { throw new Error("Live network is forbidden in companion tests"); };
@@ -888,6 +891,30 @@ test("generated plugin is import-free and initializes public hooks", async () =>
   await f.hooks.ready(); f.hooks.unload();
 });
 
+test("stored generated plugin preserves exact archive and restore confirmations", async () => {
+  const code = await readFile(new URL("../../sp-hana-bridge/plugin.js", import.meta.url), "utf8");
+  const install = "installCompanion(PluginAPI);";
+  assert.equal(code.split(install).length, 2, "the generated entry must contain one plugin installation");
+  for (const archived of [true, false]) {
+    const f = fixture();
+    // Expose the generated command executor without connecting to a live SP instance.
+    new Function("PluginAPI", code.replace(install, "PluginAPI.__generatedExecute = createCommandExecutor(PluginAPI);\n" + install))(f.api);
+    f.state.projects.p1.title = " Work ";
+    f.state.projects.p1.isArchived = !archived;
+    const exact = await f.api.__generatedExecute("projects.archive", { projectId: "p1", expectedTitle: " Work ", archived });
+    assert.equal(exact.ok, true, JSON.stringify(exact));
+    assert.equal(f.state.projects.p1.isArchived, archived);
+    assert.equal(f.calls.filter(([op]) => op === "updateProject").length, 1);
+    f.state.projects.p1.title = "Work";
+    f.state.projects.p1.isArchived = !archived;
+    f.calls.length = 0;
+    const stale = await f.api.__generatedExecute("projects.archive", { projectId: "p1", expectedTitle: " Work ", archived });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error.code, "SP_CONFIRMATION_STALE");
+    assert.deepEqual(f.calls, [], "a stale confirmation must not write to SP");
+  }
+});
+
 test("ZIP has exact root manifest and plugin entries and no Node permission", async () => {
   const zip = await readFile(new URL("../../sp-hana-bridge/dist/hana-sp-bridge.zip", import.meta.url));
   const files = new Map(); let offset = 0;
@@ -899,8 +926,108 @@ test("ZIP has exact root manifest and plugin entries and no Node permission", as
   assert.deepEqual([...files.keys()], ["manifest.json", "plugin.js", "README.md"]);
   const manifest = JSON.parse(files.get("manifest.json")); assert.equal(manifest.iFrame, false); assert.equal(manifest.minSupVersion, "19.3.1");
   const pkg = JSON.parse(await readFile(new URL("../../sp-hana-bridge/package.json", import.meta.url), "utf8"));
-  assert.equal(VERSION, "0.6.0"); assert.equal(manifest.version, VERSION); assert.equal(pkg.version, VERSION);
+  assert.equal(VERSION, "0.8.1"); assert.equal(manifest.version, VERSION); assert.equal(pkg.version, VERSION);
   assert.ok(manifest.permissions.includes("deleteProject")); assert.ok(!manifest.permissions.includes("nodeExecution"));
   assert.deepEqual(manifest.allowedHosts, ["127.0.0.1"]);
   assert.equal(files.get("plugin.js"), await readFile(new URL("../../sp-hana-bridge/plugin.js", import.meta.url), "utf8"));
+  assert.equal(files.get("plugin.js"), createPluginCode(await loadPluginSources()), "the distributed plugin must match current source modules");
+  const embedded = await readFile(new URL("../../sp-tasks/assets/companion/hana-sp-bridge.zip", import.meta.url));
+  assert.deepEqual(embedded, zip, "Task Desk must embed the exact rebuilt companion ZIP");
+  const metadata = JSON.parse(await readFile(new URL("../../sp-tasks/assets/companion/package.json", import.meta.url), "utf8"));
+  assert.equal(metadata.size, embedded.length);
+  assert.equal(metadata.sha256, createHash("sha256").update(embedded).digest("hex"));
+  validateCompanionZip(embedded, metadata);
+});
+
+test("projects.archive sets/clears the flag, never retries the archive write, and protects the inbox", async () => {
+  const f = fixture();
+  const archived = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: true });
+  assert.equal(archived.ok, true);
+  assert.equal(archived.data.isArchived, true);
+  assert.equal(f.state.projects.p1.isArchived, true);
+  const restored = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: false });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.data.isArchived, false);
+  assert.equal(f.state.projects.p1.isArchived, false);
+  const conflict = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Wrong", archived: true });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, "SP_CONFIRMATION_STALE");
+  const inbox = await f.execute("projects.archive", { projectId: "INBOX_PROJECT", expectedTitle: "Inbox", archived: true });
+  assert.equal(inbox.ok, false);
+  assert.equal(inbox.error.code, "SP_PROTECTED_ENTITY");
+});
+
+test("restoring an already-unarchived project still clears a stale completion marker", async () => {
+  // 项目可能本来就没归档，却还留着上次归档时的完成标记。早退成 unchanged 会把这步整个跳过，
+  // 用户看到「已恢复」但项目仍是完成状态。
+  const f = fixture();
+  const p1 = f.state.projects.p1;
+  p1.isArchived = false;
+  p1.isDone = true;
+  p1.doneOn = 456;
+  const result = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: false });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.data.isArchived, false);
+  assert.equal(result.data.unchanged, false);
+  assert.equal(result.data.completionCleared, true);
+  assert.equal(p1.isDone, false);
+  assert.equal(p1.doneOn, null);
+  assert.deepEqual(f.calls.filter(([op]) => op === "updateProject").map(([, , patch]) => patch), [{ isDone: false, doneOn: null }]);
+});
+
+test("archiving an already-archived project writes nothing", async () => {
+  const f = fixture();
+  f.state.projects.p1.isArchived = true;
+  const result = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.data.unchanged, true);
+  assert.deepEqual(f.calls.filter(([op]) => op === "updateProject"), []);
+});
+
+test("projects.archive reports completionCleared=false when the completion fields are rejected", async () => {  const f = fixture();
+  const p1 = f.state.projects.p1;
+  p1.isArchived = true;
+  p1.isDone = true;
+  p1.doneOn = 123;
+  const updateProject = f.api.updateProject;
+  f.api.updateProject = async (id, patch) => {
+    if (Object.hasOwn(patch, "isDone") || Object.hasOwn(patch, "doneOn")) {
+      f.calls.push(["updateProject", id, clone(patch)]);
+      throw new Error("typia rejects completion fields");
+    }
+    return updateProject(id, patch);
+  };
+  const result = await f.execute("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: false });
+  assert.equal(result.ok, true);
+  assert.equal(result.data.isArchived, false);
+  assert.equal(result.data.completionCleared, false);
+  assert.equal(f.state.projects.p1.isArchived, false);
+  assert.deepEqual(f.calls.filter(([op]) => op === "updateProject").map(([, id, patch]) => patch), [{ isArchived: false }, { isDone: false, doneOn: null }]);
+});
+
+test("taskOrder backlog and tag reorder use updateProject/updateTag, preserve main/membership, and reject stale sets", async () => {
+  const f = fixture();
+  f.state.projects.p1.backlogTaskIds = ["b2", "b1"];
+  f.state.projects.p1.taskIds = ["m1"];
+  f.state.tasks.b1 = { id: "b1", title: "B1", projectId: "p1", parentId: null, subTaskIds: [], tagIds: ["t1"], isDone: false, doneOn: null, timeSpent: 0, timeEstimate: 0 };
+  f.state.tasks.b2 = { id: "b2", title: "B2", projectId: "p1", parentId: null, subTaskIds: [], tagIds: ["t1"], isDone: false, doneOn: null, timeSpent: 0, timeEstimate: 0 };
+  f.state.tasks.m1 = { id: "m1", title: "M1", projectId: "p1", parentId: null, subTaskIds: [], tagIds: [], isDone: false, doneOn: null, timeSpent: 0, timeEstimate: 0 };
+  f.state.tags.t1.taskIds = ["b2", "b1"];
+  const before = f.calls.length;
+  const backlog = await f.execute("taskOrder.update", { contextType: "backlog", contextId: "p1", expectedTaskIds: ["b2", "b1"], taskIds: ["b1", "b2"] });
+  assert.equal(backlog.ok, true);
+  assert.deepEqual(f.state.projects.p1.backlogTaskIds, ["b1", "b2"]);
+  assert.deepEqual(f.state.projects.p1.taskIds, ["m1"]);
+  assert.equal(f.calls.length, before + 1);
+  const tagOrder = await f.execute("taskOrder.update", { contextType: "tag", contextId: "t1", expectedTaskIds: ["b2", "b1"], taskIds: ["b1", "b2"] });
+  assert.equal(tagOrder.ok, true);
+  assert.deepEqual(f.state.tags.t1.taskIds, ["b1", "b2"]);
+  assert.deepEqual(f.state.tasks.b1.tagIds, ["t1"]);
+  assert.deepEqual(f.state.tasks.b2.tagIds, ["t1"]);
+  const stale = await f.execute("taskOrder.update", { contextType: "tag", contextId: "t1", expectedTaskIds: ["b1", "b2"], taskIds: ["b1", "b2"] });
+  assert.equal(stale.ok, true); // same order is unchanged, no write
+  f.state.tags.t1.taskIds = ["b2", "b1"];
+  const conflict = await f.execute("taskOrder.update", { contextType: "tag", contextId: "t1", expectedTaskIds: ["b1", "b2"], taskIds: ["b1", "b2"] });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, "SP_ORDER_CONFLICT");
 });

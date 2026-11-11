@@ -232,13 +232,15 @@ for (const tool of durationTools) {
   });
 }
 
-test("pre-step 实际回调保全用户同前缀原文，重复调用不返回决策", async () => {
+test("pre-step 保全用户同前缀原文，不读任务或返回无用决策", async () => {
   const { hooks, state } = await setup();
   state.tasks.push({ id: "existing", title: "已有任务", isDone: false });
   assert.deepEqual([...hooks.keys()], ["agent/pre-step"]);
   const part = { type: "text", text: "[任务台] 这是用户自己输入的" };
   const handler = hooks.get("agent/pre-step");
-  const out = await handler({ messages: [{ role: "user", content: [part] }] });
-  assert.equal(out.messages[0].content[1], part);
-  assert.equal(await handler({ messages: out.messages }), undefined);
+  const messages = [{ role: "user", content: [part] }];
+  assert.equal(await handler({ messages }), undefined);
+  assert.equal(await handler({ messages }), undefined);
+  assert.equal(messages[0].content[0], part);
+  assert.deepEqual(state.requests, []);
 });

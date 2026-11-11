@@ -24,6 +24,7 @@ const bridgeStatus = $("bridge-status");
 const bridgeCode = $("bridge-code");
 const bridgeCodeField = $("bridge-code-field");
 const bridgeButtons = [$("bridge-refresh"), $("bridge-pair"), $("bridge-disable")];
+const bridgeRecoveryAction = $("bridge-recovery-action");
 const bridgeDownload = $("bridge-download");
 const bridgeDownloadStatus = $("bridge-download-status");
 const bridgeCopyPath = $("bridge-copy-path");
@@ -37,11 +38,17 @@ let restConnected = null;
 const followDesktop = $("follow-desktop-theme");
 const desktopStatus = $("desktop-theme-status");
 let desktopBusy = false;
+let desktopIntent = 0;
 const DESKTOP_CARDS_URL = "https://github.com/shenmingganlin/sp-desktop-cards/releases/latest";
 const downloadDesktopCards = $("download-desktop-cards");
 const copyDesktopCardsButton = $("copy-desktop-cards-link");
 const desktopCardsStatus = $("desktop-cards-status");
 let desktopCardsBusy = false;
+const enableUiAutomation = $("enable-ui-automation");
+const uiAutomationStatus = $("ui-automation-status");
+let uiAutomationBusy = false;
+const bridgeIsolated = $("bridge-isolated");
+const bridgeIsolatedStatus = $("bridge-isolated-status");
 
 let busy = false;
 
@@ -57,7 +64,10 @@ async function api(path, init) {
   // diagnose 的 ok 是诊断结论，不是路由是否执行成功；配置接口仍按错误信封处理。
   if (!response.ok || (body?.ok === false && path !== "/diagnose")) {
     const detail = typeof body?.error === "string" ? body.error : typeof body?.error?.message === "string" ? body.error.message : typeof body?.message === "string" ? body.message : "";
-    throw Object.assign(new Error(detail || `接口返回 ${response.status}`), typeof body?.code === "string" ? { code: body.code } : {});
+    throw Object.assign(new Error(detail || `接口返回 ${response.status}`), {
+      ...(typeof body?.code === "string" ? { code: body.code } : {}),
+      ...(typeof body?.bridgeIsolated === "boolean" ? { bridgeIsolated: body.bridgeIsolated } : {}),
+    });
   }
   if (path === "/diagnose" &&
       (typeof body?.ok !== "boolean" || typeof body?.verdict !== "string" || !Array.isArray(body?.steps))) {
@@ -70,12 +80,12 @@ function renderDesktopTheme(state) {
   // 勾选状态必须跟着真实设置走：页面刷新后只看状态文字、开关却回弹，会让人以为没保存。
   followDesktop.checked = state.follow === true;
   desktopStatus.dataset.fault = String(!!state.error);
-  if (!state.found) {
-    desktopStatus.textContent = "没找到本机的「SP 桌面卡片」。装好后打开一次，这里就能认出来。";
-    return;
-  }
   if (state.error) {
     desktopStatus.textContent = state.error;
+    return;
+  }
+  if (!state.found) {
+    desktopStatus.textContent = "没找到本机的「SP 桌面卡片」。装好后打开一次，这里就能认出来。";
     return;
   }
   if (!state.follow) {
@@ -87,9 +97,12 @@ function renderDesktopTheme(state) {
 }
 
 async function loadDesktopTheme() {
+  const intent = desktopIntent;
   try {
-    renderDesktopTheme(await api("/desktop-theme"));
+    const state = await api("/desktop-theme");
+    if (intent === desktopIntent) renderDesktopTheme(state);
   } catch (error) {
+    if (intent !== desktopIntent) return;
     desktopStatus.dataset.fault = "true";
     desktopStatus.textContent = `读取失败：${error.message}`;
   }
@@ -98,6 +111,7 @@ async function loadDesktopTheme() {
 async function saveDesktopTheme() {
   if (desktopBusy) return;
   desktopBusy = true;
+  desktopIntent++;
   followDesktop.disabled = true;
   try {
     const state = await api("/desktop-theme", {
@@ -211,7 +225,6 @@ async function loadConfig() {
     baseUrlInput.placeholder = "http://127.0.0.1:3876";
     // 令牌不回传明文。已有就只说「已保存」，不留占位让人误以为要重填。
     if (config.hasToken) {
-      tokenInput.value = "";
       tokenInput.placeholder = config.tokenSource === "settings" ? "已保存（留空表示不改）" : "自动读取中（留空表示不改）";
       tokenHint.textContent = config.tokenSource === "settings"
         ? "当前用的是这里手填的令牌。留空保存表示不改。"
@@ -219,6 +232,15 @@ async function loadConfig() {
     } else {
       tokenInput.placeholder = "留空表示自动读取";
       tokenHint.textContent = "留空即可。打开 SP 的本地接口后，它会自己写一个令牌文件，这个应用会去读。";
+    }
+    if (!uiAutomationBusy) {
+      enableUiAutomation.checked = config.enableUiAutomation === true;
+      uiAutomationStatus.textContent = enableUiAutomation.checked ? "已打开，界面操作仍会在执行前检查页面结构。" : "已关闭，所有界面操作都会被拒绝。";
+    }
+    if (!profileBusy && !profileChoiceDirty && !profileSwitchFailed && !bridgeSetup?.bridge.desiredProfile) {
+      bridgeIsolated.checked = config.bridgeIsolated === true;
+      bridgeIsolated.value = bridgeIsolated.checked ? "local-machine" : "native";
+      bridgeIsolatedStatus.textContent = "已读取保存的模式；实际运行状态另行核实。";
     }
   } catch (error) {
     saveStatus.textContent = `读不到当前设置：${String(error?.message ?? error)}`;
@@ -250,6 +272,7 @@ async function useAutomaticToken() {
 }
 
 async function savePatch(patch) {
+  const tokenDraft = tokenInput.value;
   busy = true;
   saveBtn.disabled = true;
   if (autoTokenBtn) autoTokenBtn.disabled = true;
@@ -261,14 +284,16 @@ async function savePatch(patch) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch),
     });
-    tokenInput.value = "";
+    if (Object.hasOwn(patch, "accessToken") && tokenInput.value === tokenDraft) tokenInput.value = "";
     saveStatus.textContent = "已保存，重新检测";
     busy = false;
     saveBtn.disabled = false;
     await runDiagnose();
+    return true;
   } catch (error) {
     saveStatus.textContent = String(error?.message ?? error);
     saveStatus.dataset.fault = "true";
+    return false;
   } finally {
     busy = false;
     saveBtn.disabled = false;
@@ -288,6 +313,11 @@ function describeBridge(status) {
     return { state: "fault", summary: "连接出错", text: `桥接状态检查失败：${status.error.code || "SP_BRIDGE_ERROR"}。${status.error.message || "请检查运行权限与配对状态。"}`, fault: true };
   }
   if (status.available === false) return { state: "fault", summary: "需要升级 Hana", text: "当前 Hana 没有提供所需的托管运行接口，请升级 Hana 后再配对。", fault: true };
+  // A lifecycle transition (cold start, resume, profile switch) is normal waiting.
+  // Treating it as a fault sends the user to permission/native-identity troubleshooting.
+  if (status.transitioning === true) {
+    return { state: "wait", summary: "正在启动", text: "桥接正在启动或切换，会自动检查，无需再次点击。", fault: false };
+  }
   if (status.stopping === true || status.running === true && status.accepting === false) {
     return { state: "fault", summary: "正在停止", text: "桥接正在停止或停止尚未确认，请稍后刷新；现在不能执行扩展管理操作。", fault: true };
   }
@@ -298,11 +328,45 @@ function describeBridge(status) {
   }
   if (status.connected) return { state: "ok", summary: `已连接${status.pluginVersion ? ` · ${status.pluginVersion}` : ""}`, text: `SP 扩展已连接${status.pluginVersion ? `（${status.pluginVersion}）` : ""}。`, fault: false };
   if (status.running) return { state: "wait", summary: "等待 SP 插件连接", text: "本机桥接正在运行，等待 SP 插件连接。在 SP 扩展中粘贴配对码后点刷新。", fault: false };
-  if (status.runtimeState === "starting") return { state: "wait", summary: "正在启动", text: "桥接正在启动，Windows 首次启动可能要一分钟。稍后点刷新。", fault: false };
+  if (status.runtimeState === "starting") return { state: "wait", summary: "正在启动", text: "桥接正在启动，会自动检查，无需再次点击。", fault: false };
   return { state: "fault", summary: "桥接未就绪", text: "已启用但本机桥接尚未就绪。请检查 Hana 运行权限和 native 身份设置，再点击启用。", fault: true };
 }
 
 let shownBridgeState = null;
+let startingRetry = null;
+let pageActive = true;
+let pageGeneration = 0;
+let lastBridgeRead = 0;
+let profileBusy = false;
+let profileChoiceDirty = false;
+let profileSwitchFailed = false;
+
+// Only reads are repeated. Permissions, pairing and runtime starts are never retried here.
+const STARTING_RETRY_MS = 3000;
+const STATUS_REFRESH_MS = 10000;
+function cancelStartingRetry() {
+  if (startingRetry !== null) {
+    clearTimeout(startingRetry);
+    startingRetry = null;
+  }
+}
+function armStartingRetry(view) {
+  cancelStartingRetry();
+  if (!pageActive || document.hidden) return;
+  startingRetry = setTimeout(runStartingRetry, view?.state === "wait" ? STARTING_RETRY_MS : STATUS_REFRESH_MS);
+}
+function runStartingRetry() {
+  startingRetry = null;
+  // 用户可能正在配对或停用；那一次操作会自己刷新，别插队。
+  if (!pageActive || document.hidden) return;
+  if (bridgeBusy || profileBusy) {
+    armStartingRetry({ state: "wait" });
+    return undefined;
+  }
+  if (Date.now() - lastBridgeRead >= 30000) showBridgeState("wait", "正在重新核实连接");
+  return bridgeAction("status", { automatic: true, full: true });
+}
+
 function showBridgeState(state, summary) {
   bridgeOverview.dataset.state = state;
   bridgeSummary.textContent = summary;
@@ -319,6 +383,7 @@ function renderBridgeStatus(status) {
   validateBridgeStatus(status);
   const view = describeBridge(status);
   showBridgeState(view.state, view.summary);
+  armStartingRetry(view);
   bridgeStatus.dataset.fault = String(view.fault);
   bridgeStatus.textContent = view.text;
   // The overview row already says "connected"; the section repeats only what needs action.
@@ -349,11 +414,16 @@ function validateBridgeSetup(result) {
   for (const capability of result.capabilities) {
     if (!capability || typeof capability.id !== "string" || typeof capability.label !== "string" ||
         typeof capability.description !== "string" || typeof capability.available !== "boolean" ||
-        !["rest", "bridge", "unsupported", "not_implemented"].includes(capability.requires) ||
-        !["rest", "ready", "needs_pairing", "needs_upgrade", "unsupported", "not_implemented"].includes(capability.status) ||
+        !["rest", "bridge", "ui", "unsupported", "not_implemented"].includes(capability.requires) ||
+        !["rest", "ready", "unknown", "needs_pairing", "needs_upgrade", "needs_setting", "needs_sp_update", "unsupported", "not_implemented"].includes(capability.status) ||
         !Array.isArray(capability.tools) || !capability.tools.every((tool) => typeof tool === "string")) {
       throw new Error("扩展能力清单格式不完整，请重新刷新。");
     }
+  }
+  if (result.recovery !== undefined && (!result.recovery || typeof result.recovery.title !== "string" ||
+      typeof result.recovery.detail !== "string" ||
+      !["wait", "pair", "download", "inspect", "hana-help", "none"].includes(result.recovery.action))) {
+    throw new Error("扩展恢复信息格式不完整，请重新检查。");
   }
 }
 
@@ -374,22 +444,61 @@ function renderBridgeCapabilities() {
     else if (capability.requires === "rest") {
       ready = capability.available && restConnected === true;
       badge.textContent = !capability.available ? "暂不可用" : ready ? "可用" : restConnected === null ? "待检测接口" : "需连接本地接口";
-    } else {
+    } else if (capability.status === "unknown") badge.textContent = "待确认 SP 功能";
+    else if (capability.status === "needs_setting") badge.textContent = "需开启实验功能";
+    else if (capability.status === "needs_sp_update") badge.textContent = "需更新 SP";
+    else {
       ready = connected && capability.available && capability.status === "ready";
       badge.textContent = ready ? "可用" : capability.status === "needs_upgrade" ? "需更新扩展" : "需连接扩展";
     }
     badge.dataset.ready = String(ready);
-    counts[ready ? "ready" : ["rest", "bridge"].includes(capability.requires) ? "waiting" : "closed"]++;
-    const reason = capability.status === "needs_upgrade" && capability.reason ? ` ${capability.reason}` : "";
+    const waiting = ["rest", "bridge", "ui"].includes(capability.requires) || capability.status === "needs_setting" || capability.status === "needs_sp_update";
+    counts[ready ? "ready" : waiting ? "waiting" : "closed"]++;
+    const reason = ["unknown", "needs_upgrade", "needs_setting", "needs_sp_update"].includes(capability.status) && capability.reason ? ` ${capability.reason}` : "";
     row.append(element("span", "capability-title", capability.label), badge, element("p", "hint capability-description", capability.description + reason));
     list.append(row);
   }
   hint.textContent = [`当前能力：${counts.ready} 项可用`, counts.waiting && `${counts.waiting} 项需连接`, counts.closed && `${counts.closed} 项暂未开放`].filter(Boolean).join(" · ");
 }
 
+function renderBridgeRecovery() {
+  const recovery = bridgeSetup?.recovery;
+  $("bridge-recovery").hidden = !recovery;
+  if (!recovery) return; // Old backends keep the existing bridge status projection.
+  $("bridge-recovery-title").textContent = recovery.title;
+  $("bridge-recovery-detail").textContent = recovery.detail;
+  const labels = { wait: "重新检查", pair: recovery.kind === "disabled" ? "重新启用（沿用原配对）" : bridgeSetup.bridge.enabled ? "显示现有配对码" : "启用并显示配对码", download: "保存扩展包",
+    inspect: "重新检查", "hana-help": "查看运行诊断" };
+  bridgeRecoveryAction.hidden = recovery.action === "none";
+  bridgeRecoveryAction.textContent = labels[recovery.action] || "";
+  updateBridgeButtons();
+}
+
 function renderBridgeSetup() {
   const { plugin, compatibility, requirements, bridge } = bridgeSetup;
   renderBridgeStatus(bridge);
+  renderBridgeRecovery();
+  const uiEnabled = bridgeSetup.settings?.enableUiAutomation === true;
+  if (!uiAutomationBusy) {
+    enableUiAutomation.checked = uiEnabled;
+    uiAutomationStatus.textContent = uiEnabled
+      ? "已打开，界面操作仍会在执行前检查页面结构。"
+      : "已关闭，所有界面操作都会被拒绝。";
+  }
+  $("bridge-profile-observed").textContent = `已选择：${bridge.desiredProfile || "未确认"}；实际运行：${bridge.observedProfile || "未运行或未确认"}。`;
+  if (!profileBusy) {
+    if (!profileChoiceDirty && ["native", "local-machine"].includes(bridge.desiredProfile)) {
+      bridgeIsolated.value = bridge.desiredProfile;
+      bridgeIsolated.checked = bridge.desiredProfile === "local-machine";
+    }
+    if (!profileChoiceDirty && !profileSwitchFailed) {
+      bridgeIsolatedStatus.dataset.fault = "false";
+      bridgeIsolatedStatus.textContent = bridge.observedProfile
+        ? `当前桥接状态：${bridge.runtimeState === "starting" ? "正在启动" : bridge.running ? "运行中" : "未就绪"}。`
+        : "没有确认到正在运行的桥接。";
+    }
+  }
+  $("bridge-profile-apply").disabled = profileBusy || bridgeBusy || !profileChoiceDirty;
   $("bridge-package-info").textContent = plugin.available
     ? `${plugin.name} ${plugin.version} · ${(plugin.size / 1024).toFixed(1)} KB · 需要 SP ${plugin.minSpVersion} 或更新版本。`
     : "当前任务台没有附带可用的扩展包，请通过 Hana 正常更新任务台。";
@@ -398,19 +507,26 @@ function renderBridgeSetup() {
   const text = compatibility.state === "outdated" ? `已连接的扩展 ${connectedVersion} 过旧，完整功能需要 ${compatibility.requiredVersion} 或更新版本。请保存新的扩展包，在 SP 中更新后重新连接。`
     : compatibility.state === "unknown" ? `无法确认已连接扩展的版本，需要 ${compatibility.requiredVersion} 或更新版本。`
     : compatibility.state === "unavailable" ? "宿主或扩展信息暂不可用，先检查运行条件。"
-    : compatibility.updateAvailable === true && bridge.connected ? `可以更新到 ${compatibility.latestVersion}，命令响应更快。当前版本功能完整，可稍后更新。`
+    : compatibility.updateAvailable === true && bridge.connected ? `可以更新到 ${compatibility.latestVersion}：新版扩展增加文件附件等能力。未更新时链接附件仍可用，文件附件会提示需要升级。`
     : "";
   compat.textContent = text;
   compat.hidden = !text;
   compat.dataset.fault = String(["outdated", "unknown", "unavailable"].includes(compatibility.state));
   if (compat.dataset.fault === "true") $("bridge-steps").open = true;
-  $("bridge-native-status").textContent = requirements.nativeAvailable
-    ? "Hana 已提供托管运行接口。这不代表运行权限已授予，也不代表 native 身份已初始化。"
-    : bridge.error ? "暂时无法确认 Hana 的托管运行接口，先处理上面的错误再刷新。"
-    : "当前 Hana 没有提供托管运行接口，请先升级 Hana。基础任务接口不受影响。";
+  // 身份状态要如实说：未就绪时不能让「已提供托管运行接口」读起来像一切正常。
+  const identityText = {
+    "not-ready": `native 身份未就绪：${requirements.nativeIdentityHint || "需要管理员初始化。"}`,
+    "not-permitted": "native 运行权限尚未授予，请在 Hana 中批准任务台的 app/runtime.native。",
+  }[requirements.nativeIdentity];
+  $("bridge-native-status").textContent = identityText
+    ? identityText
+    : requirements.nativeAvailable
+      ? "Hana 已提供托管运行接口。这不代表运行权限已授予，也不代表 native 身份已初始化。"
+      : bridge.error ? "暂时无法确认 Hana 的托管运行接口，先处理上面的错误再刷新。"
+      : "当前 Hana 没有提供托管运行接口，请先升级 Hana。基础任务接口不受影响。";
   $("bridge-native-help").hidden = requirements.platform !== "win32";
   const permissions = $("bridge-permissions");
-  const labels = { "app/runtime.execute": "启动托管服务", "app/runtime.native": "使用原生运行环境", "app/runtime.network": "允许服务网络访问" };
+  const labels = { "app/runtime.execute": "启动托管服务", "app/runtime.native": "使用原生运行环境", "app/runtime.local-machine": "可改为以当前账户运行", "app/runtime.network": "允许服务网络访问" };
   permissions.replaceChildren();
   for (const permission of requirements.permissions) {
     const row = document.createElement("li");
@@ -421,9 +537,15 @@ function renderBridgeSetup() {
 }
 
 function updateBridgeButtons() {
-  for (const button of bridgeButtons) button.disabled = bridgeBusy;
-  $("bridge-pair").disabled = bridgeBusy || bridgeSetup?.requirements.nativeAvailable === false && !bridgeSetup.bridge.error;
+  const locked = bridgeBusy || profileBusy;
+  for (const button of bridgeButtons) button.disabled = locked;
+  bridgeIsolated.disabled = locked;
+  $("bridge-profile-apply").disabled = locked || !profileChoiceDirty;
+  $("bridge-pair").disabled = locked || bridgeSetup?.requirements.nativeAvailable === false && !bridgeSetup.bridge.error;
   bridgeDownload.disabled = bridgeBusy || exportBusy || bridgeSetup?.plugin.available !== true;
+  const action = bridgeSetup?.recovery?.action;
+  bridgeRecoveryAction.disabled = locked || !action || action === "none" ||
+    action === "pair" && $("bridge-pair").disabled || action === "download" && bridgeDownload.disabled;
   if (bridgeCopyPath) bridgeCopyPath.disabled = exportBusy || !savedPluginPath;
 }
 
@@ -433,40 +555,85 @@ function clearPairingCode() {
   bridgeCopyStatus.textContent = "";
 }
 
-async function readBridgeSetup() {
-  const result = await api("/bridge/setup");
-  validateBridgeSetup(result);
-  bridgeSetup = result;
-  renderBridgeSetup();
+let bridgeSetupRead = 0;
+async function readBridgeSetup({ automatic = false } = {}) {
+  const request = ++bridgeSetupRead;
+  try {
+    const result = await api(automatic ? "/bridge/connection" : "/bridge/setup", { signal: AbortSignal.timeout(8000) });
+    if (request !== bridgeSetupRead || !pageActive || document.hidden) return;
+    validateBridgeSetup(result);
+    // A light read has no probe results (its UI capability is "unknown"), so it
+    // may only merge into an existing payload with identical connection facts —
+    // never let it erase probed settings or capabilities.
+    const sameFacts = bridgeSetup?.bridge.connected === result.bridge.connected &&
+      bridgeSetup?.bridge.pluginVersion === result.bridge.pluginVersion;
+    bridgeSetup = automatic && bridgeSetup && sameFacts
+      ? { ...result, settings: bridgeSetup.settings, capabilities: bridgeSetup.capabilities }
+      : result;
+    lastBridgeRead = Date.now();
+    renderBridgeSetup();
+  } catch (error) {
+    if (request === bridgeSetupRead) throw error;
+  }
 }
 
-async function bridgeAction(action) {
-  if (bridgeBusy) return;
+
+async function readRestHeartbeat(ticket) {
+  if (busy) return;
+  let state = "unknown";
+  try {
+    const result = await api("/connection/health", { signal: AbortSignal.timeout(8000) });
+    if (["ready", "offline", "unknown"].includes(result?.rest?.state)) state = result.rest.state;
+  } catch { /* Fixed projection; never echo raw network text. */ }
+  if (ticket !== bridgeSetupRead || !pageActive || document.hidden || busy) return;
+  restConnected = state === "ready";
+  setVerdict(state === "ready" ? "本地接口已就绪" : state === "offline" ? "本地接口未连通，请检查 SP 本地 REST API" : "本次未确认本地接口状态", state === "ready" ? "ok" : "fault");
+  renderBridgeCapabilities();
+}
+
+async function bridgeAction(action, { automatic = false, full = false } = {}) {
+  if (!pageActive || document.hidden) return;
+  if (profileBusy) return;
+  if (bridgeBusy) {
+    // An automatic heartbeat yields to whatever is already running.
+    if (automatic) return;
+    // A user's explicit action outranks an in-flight read; never drop the click.
+    ++bridgeSetupRead;
+    bridgeBusy = false;
+  }
   bridgeBusy = true;
+  const actionGeneration = pageGeneration;
   updateBridgeButtons();
   $("bridge-setup").setAttribute("aria-busy", "true");
-  clearPairingCode();
+  if (!automatic) clearPairingCode();
   bridgeStatus.hidden = false;
   bridgeStatus.textContent = action === "pair" ? "正在启动桥接…" : "正在读取连接状态…";
   bridgeStatus.dataset.fault = "false";
   try {
     if (action !== "status") {
       const result = await api(`/bridge/${action}`, { method: "POST" });
+      if (actionGeneration !== pageGeneration || !pageActive || document.hidden) { clearPairingCode(); return; }
       const status = action === "pair" ? result.status : result.bridge;
       renderBridgeStatus(status);
       if (action === "pair") {
-        if (status.enabled !== true || status.running !== true || status.error || status.available === false ||
+        const pending = result.pending === true && status.runtimeState === "starting" &&
+          (!status.error || status.error.code === "SP_BRIDGE_STARTING");
+        if (status.enabled !== true || (!pending && (status.running !== true || status.error)) || status.available === false ||
             typeof result.pairingCode !== "string" || !/^HANA-SP1\.[A-Za-z0-9_-]{1,4096}$/.test(result.pairingCode)) throw new Error("未收到有效的配对码，或本机桥接尚未就绪。");
         bridgeCode.value = result.pairingCode;
         bridgeCodeField.hidden = false;
       }
     }
     // A read refreshes capabilities after pairing without discarding its code.
-    await readBridgeSetup();
+    const ticket = bridgeSetupRead + 1;
+    await Promise.all([readBridgeSetup({ automatic: automatic && !full }), automatic ? readRestHeartbeat(ticket) : undefined]);
+    if (automatic && bridgeSetup?.bridge && (bridgeSetup.bridge.connected || !bridgeSetup.bridge.enabled)) clearPairingCode();
   } catch (error) {
+    if (actionGeneration !== pageGeneration || !pageActive || document.hidden) return;
     bridgeSetup = null;
     const starting = error?.code === "SP_BRIDGE_STARTING";
     showBridgeState(starting ? "wait" : "fault", starting ? "正在启动" : "连接出错");
+    armStartingRetry({ state: starting ? "wait" : "fault" });
     bridgeStatus.hidden = false;
     bridgeStatus.textContent = String(error?.message ?? error) + (starting ? "就绪后再点一次「重新显示配对码」。" : "");
     bridgeStatus.dataset.fault = String(!starting);
@@ -479,6 +646,7 @@ async function bridgeAction(action) {
     bridgeBusy = false;
     updateBridgeButtons();
     $("bridge-setup").setAttribute("aria-busy", "false");
+    if (actionGeneration !== pageGeneration && pageActive && !document.hidden) void bridgeAction("status", { automatic: true });
   }
 }
 
@@ -611,8 +779,103 @@ async function copyDesktopCardsLink() {
 }
 
 followDesktop.addEventListener("change", () => { void saveDesktopTheme(); });
+enableUiAutomation.addEventListener("change", async () => {
+  if (uiAutomationBusy) return;
+  const wanted = enableUiAutomation.checked;
+  uiAutomationBusy = true;
+  enableUiAutomation.disabled = true;
+  uiAutomationStatus.textContent = "保存中";
+  try {
+    const saved = await savePatch({ enableUiAutomation: wanted });
+    if (!saved) {
+      enableUiAutomation.checked = !wanted;
+      uiAutomationStatus.textContent = "保存失败，开关已回退。";
+      return;
+    }
+    enableUiAutomation.checked = wanted;
+    uiAutomationStatus.textContent = wanted ? "已打开，界面操作仍会在执行前检查页面结构。" : "已关闭，所有界面操作都会被拒绝。";
+    try { await readBridgeSetup(); }
+    catch (error) {
+      bridgeSetup = null;
+      renderBridgeCapabilities();
+      uiAutomationStatus.textContent += ` 能力列表刷新失败：${String(error?.message ?? error)}`;
+    }
+  } finally {
+    uiAutomationBusy = false;
+    enableUiAutomation.disabled = false;
+  }
+});
+bridgeIsolated.addEventListener("change", () => {
+  profileChoiceDirty = true;
+  profileSwitchFailed = false;
+  bridgeIsolated.checked = bridgeIsolated.value === "local-machine";
+  bridgeIsolatedStatus.dataset.fault = "false";
+  bridgeIsolatedStatus.textContent = bridgeIsolated.checked
+    ? "尚未切换。local-machine 使用当前账户权限，无文件系统隔离；确认后将重启桥接。"
+    : "尚未切换。确认后使用 native；身份已就绪时无需再次初始化。";
+  $("bridge-profile-apply").disabled = bridgeBusy || profileBusy;
+});
+$("bridge-profile-apply").addEventListener("click", async () => {
+  if (bridgeBusy || profileBusy || !profileChoiceDirty) return;
+  const wanted = bridgeIsolated.value === "local-machine";
+  let pending = false;
+  profileBusy = true;
+  ++bridgeSetupRead;
+  clearPairingCode();
+  updateBridgeButtons();
+  bridgeIsolated.disabled = true;
+  $("bridge-profile-apply").disabled = true;
+  bridgeIsolatedStatus.textContent = "正在切换运行模式，桥接会重启…";
+  bridgeIsolatedStatus.dataset.fault = "false";
+  try {
+    const response = await api("/bridge/profile", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ isolated: wanted }) });
+    if (response?.ok !== true) throw new Error(response?.error || "切换失败。");
+    profileSwitchFailed = false;
+    pending = response.pending === true;
+    bridgeIsolatedStatus.textContent = pending
+      ? "运行模式已保存，桥接正在启动；就绪后再检查，当前尚不能执行扩展命令。"
+      : wanted ? "已切换到 local-machine：以你的 Windows 账户运行，不依赖 native 身份。"
+        : "已切换回 native：需要管理员初始化身份。";
+    // 换档会换进程，状态页得重新读一遍，否则还显示旧进程的结论。
+    try { await readBridgeSetup(); }
+    catch {
+      // The switch was acknowledged. A failed follow-up read must not turn it
+      // into a failed write or cause another switch; only status reads retry.
+      bridgeIsolatedStatus.textContent = pending
+        ? "运行模式已保存，桥接正在启动；连接状态暂未刷新，将自动重试。"
+        : "运行模式已切换，连接状态暂未刷新，将自动重试。";
+      bridgeIsolatedStatus.dataset.fault = "false";
+    }
+  } catch (error) {
+    profileSwitchFailed = true;
+    let saved = error?.bridgeIsolated;
+    if (typeof saved !== "boolean") {
+      try { saved = (await api("/config")).bridgeIsolated; } catch { /* Keep the attempted state when persistence cannot be checked. */ }
+    }
+    if (typeof saved === "boolean") {
+      bridgeIsolated.checked = saved;
+      bridgeIsolated.value = saved ? "local-machine" : "native";
+    }
+    bridgeIsolatedStatus.dataset.fault = "true";
+    bridgeIsolatedStatus.textContent = String(error?.message ?? error) + (typeof saved === "boolean" ? "" : " 无法确认当前保存的运行模式，请刷新后检查。");
+  } finally {
+    profileBusy = false;
+    profileChoiceDirty = false;
+    bridgeIsolated.disabled = false;
+    $("bridge-profile-apply").disabled = true;
+    updateBridgeButtons();
+    armStartingRetry({ state: pending || bridgeSetup?.bridge.runtimeState === "starting" ? "wait" : "" });
+  }
+});
 downloadDesktopCards.addEventListener("click", () => { void openDesktopCards(); });
 copyDesktopCardsButton.addEventListener("click", () => { void copyDesktopCardsLink(); });
+bridgeRecoveryAction.addEventListener("click", () => {
+  const action = bridgeSetup?.recovery?.action;
+  if (action === "wait" || action === "inspect") void bridgeAction("status");
+  else if (action === "pair") void bridgeAction("pair");
+  else if (action === "download") void exportPlugin();
+  else if (action === "hana-help") $("bridge-help").open = true;
+});
 $("bridge-refresh").addEventListener("click", () => { void bridgeAction("status"); });
 $("bridge-pair").addEventListener("click", () => { void bridgeAction("pair"); });
 $("bridge-disable").addEventListener("click", () => { void bridgeAction("disable"); });
@@ -621,6 +884,16 @@ bridgeCopyPath?.addEventListener("click", () => { void copyPluginPath(); });
 $("bridge-copy").addEventListener("click", () => { void copyPairingCode(); });
 $("bridge-hide").addEventListener("click", clearPairingCode);
 globalThis.addEventListener?.("pagehide", clearPairingCode);
+globalThis.addEventListener?.("pagehide", () => { pageActive = false; ++pageGeneration; ++bridgeSetupRead; cancelStartingRetry(); });
+function resumeStatus() {
+  if (document.hidden) { ++pageGeneration; ++bridgeSetupRead; cancelStartingRetry(); clearPairingCode(); return; }
+  pageActive = true;
+  showBridgeState("wait", "正在重新核实连接");
+  void bridgeAction("status", { automatic: true });
+}
+document.addEventListener?.("visibilitychange", resumeStatus);
+globalThis.addEventListener?.("pageshow", resumeStatus);
+globalThis.addEventListener?.("focus", resumeStatus);
 rerun.addEventListener("click", () => { void runDiagnose(); });
 saveBtn.addEventListener("click", () => { void save(); });
 autoTokenBtn?.addEventListener("click", () => { void useAutomaticToken(); });

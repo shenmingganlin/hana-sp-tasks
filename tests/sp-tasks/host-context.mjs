@@ -40,11 +40,12 @@ const examples = {
   sp_tasks_ui: { command: "focus.show" },
   sp_tasks_attachments: { action: "list", taskId: "task-1" },
   sp_tasks_keyboard: { action: "get" },
+  sp_tasks_ui_automation: { action: "status" },
 };
 
-async function setup() {
+async function setup({ answer = { action: "confirmed" }, askError = null, withoutAsk = false } = {}) {
   const tools = new Map();
-  const requests = [], runtimeRequests = [], logs = [], results = [];
+  const requests = [], runtimeRequests = [], logs = [], results = [], prompts = [];
   const state = {
     tasks: [{ id: "task-1", title: "Fixture task", isDone: false, projectId: "INBOX_PROJECT", tagIds: [], subTaskIds: [], timeSpent: 0, timeSpentOnDay: {} }],
     projects: [{ id: "INBOX_PROJECT", title: "Inbox" }, { id: "project-1", title: "Work" }],
@@ -61,6 +62,11 @@ async function setup() {
   const store = new Map([["sp-bridge-v1", { protocol: 1, enabled: true, controlToken: "c".repeat(43), pluginToken: "p".repeat(43) }]]);
   const currentRuntime = { runtimeId: "memory-runtime", state: "ready", service: { id: "sp-bridge", state: "ready", port: 3877 } };
   const sdk = {
+    ...(!withoutAsk ? { userInteraction: { ask: async (options) => {
+      prompts.push(clone(options));
+      if (askError) throw askError;
+      return answer;
+    } } } : {}),
     dataDir: "memory-host-context",
     bus: { request: async () => { throw new Error("Host bus access is forbidden"); } },
     storage: { global: {
@@ -86,9 +92,11 @@ async function setup() {
         assert.equal(init.headers.Authorization, `Bearer ${"c".repeat(43)}`);
         const body = init.body === undefined ? undefined : JSON.parse(init.body);
         runtimeRequests.push({ route, method: init.method, body });
-        if (route === "/internal/status") return response({ connected: true, accepting: true, pluginVersion: "0.5.0", lastSeen: 0, protocol: 1 });
+        if (route === "/internal/status") return response({ connected: true, accepting: true, pluginVersion: "0.5.0", lastSeen: Date.now(), protocol: 1 });
         assert.equal(route, "/internal/execute");
         if (body.op === "ui.command") return response({ command: body.args.command, submitted: true, verification: "submitted" });
+        if (body.op === "ui.configure") return response({ enabled: body.args.enabled === true });
+        if (body.op === "ui.probe") return response({ appVersion: "19.3.1", language: "zh-CN", supported: true, selectors: [{ id: "appRoot", selector: "app-root", fallbacks: [], required: true, testedVersions: ["19.3.1"], group: "core", found: true, usedSelector: "app-root" }], missing: [], missingGroups: [] });
         if (body.op === "attachments.list") return response(state.attachments);
         if (body.op.startsWith("attachments.")) {
           assert.equal(body.args.expectedRevision, state.attachments.revision);
@@ -213,7 +221,7 @@ async function setup() {
       assert.equal(JSON.stringify(value).includes(marker), false, `Host context leaked through ${label}`);
     }
   };
-  return { tools, state, requests, runtimeRequests, call, assertNoContextLeak };
+  return { tools, state, requests, runtimeRequests, prompts, call, assertNoContextLeak };
 }
 
 test("all registered schemas remain closed and never advertise host context", async () => {
@@ -326,4 +334,53 @@ test("context is never inspected and cannot supply missing business fields", asy
     assert.match(result.message, /callToken/);
   }
   f.assertNoContextLeak();
+});
+
+test("actual app deletion handlers forward trusted context through bridgeGuard only to the host dialog", async (t) => {
+  for (const [kind, args, operation, body] of [
+    ["project", { action: "delete", projectId: "project-1", confirmTitle: "Work", allowCascade: true }, "projects.delete",
+      { projectId: "project-1", confirmTitle: "Work", allowCascade: true }],
+    ["counter", { action: "delete", counterId: "counter-1", confirmTitle: "Fixture counter", allowHistoryDelete: true }, "counters.delete",
+      { counterId: "counter-1", confirmTitle: "Fixture counter", allowHistoryDelete: true }],
+  ]) await t.test(kind, async () => {
+    const f = await setup();
+    const tool = kind === "project" ? "sp_tasks_projects" : "sp_tasks_counter_config";
+    const result = await f.call(tool, Object.freeze({ ...args, context: contexts.document }));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(f.prompts.length, 1, "The actual registration and guard path must preserve host context");
+    assert.equal(f.prompts[0].sessionPath, contexts.document.sessionPath);
+    assert.equal(f.prompts[0].timeoutMs, 120000);
+    assert.deepEqual(f.runtimeRequests.filter((request) => request.route === "/internal/execute").map((request) => request.body), [{ op: operation, args: body }]);
+    assert.equal(f.requests.length, 0);
+    f.assertNoContextLeak();
+  });
+});
+
+test("actual app refuses denied or unavailable deletion confirmation before REST and bridge effects", async (t) => {
+  for (const [tool, args] of [
+    ["sp_tasks_projects", { action: "delete", projectId: "project-1", confirmTitle: "Work", allowCascade: true }],
+    ["sp_tasks_counter_config", { action: "delete", counterId: "counter-1", confirmTitle: "Fixture counter", allowHistoryDelete: true }],
+  ]) {
+    for (const [label, options, hostContext, code, promptCount] of [
+      ["denied", { answer: { action: "rejected" } }, contexts.model, "SP_DELETE_CANCELLED", 1],
+      ["timeout", { answer: { action: "timeout" } }, contexts.model, "SP_DELETE_CANCELLED", 1],
+      ["aborted", { answer: { action: "aborted" } }, contexts.model, "SP_DELETE_CANCELLED", 1],
+      ["null answer", { answer: null }, contexts.model, "SP_DELETE_CANCELLED", 1],
+      ["host error", { askError: Object.assign(new Error(marker), { outcomeUnknown: true, code: marker }) }, contexts.model, "SP_DELETE_CONFIRMATION_UNAVAILABLE", 1],
+      ["missing ask", { withoutAsk: true }, contexts.model, "SP_DELETE_CONFIRMATION_UNAVAILABLE", 0],
+      ["missing session", {}, undefined, "SP_DELETE_CONFIRMATION_UNAVAILABLE", 0],
+    ]) await t.test(`${tool}: ${label}`, async () => {
+      const f = await setup(options);
+      const before = clone(f.state);
+      const result = await f.call(tool, { ...args, context: hostContext });
+      assert.equal(result.ok, false);
+      assert.equal(result.code, code);
+      assert.equal(result.outcomeUnknown, undefined);
+      assert.equal(f.prompts.length, promptCount);
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.runtimeRequests.length, 0, "Confirmation refusal must occur before counter bridge status checks");
+      assert.deepEqual(f.state, before);
+      f.assertNoContextLeak();
+    });
+  }
 });

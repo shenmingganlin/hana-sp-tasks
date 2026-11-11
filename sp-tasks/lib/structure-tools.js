@@ -1,6 +1,8 @@
 import { SpError } from "./sp.js";
 import { invalidateNotice } from "./notice.js";
 import { registerAppTool } from "./tool-registration.js";
+import { confirmDeletion } from "./delete-confirmation.js";
+import { versionAtLeast } from "./capabilities.js";
 
 const WRITE_ACTIONS = new Set(["create", "update", "delete"]);
 const PROTECTED = new Set(["INBOX_PROJECT", "TODAY"]);
@@ -80,6 +82,22 @@ async function invoke(bridge, operation, args, writing = false) {
   }
 }
 
+/**
+ * 归档是 0.7.0 才有的操作。旧插件会回「Unsupported bridge operation」，
+ * 那是协议层的说法；对用户要说是版本不够，否则他以为功能不存在，而不是该升级。
+ */
+async function requirePluginVersion(bridge, minimum, feature) {
+  let status;
+  try { status = await bridge.status(); }
+  catch { throw new SpError("SP_BRIDGE_UNAVAILABLE", "无法确认 SP 配套插件连接，请在任务台设置中检查连接。"); }
+  if (status?.enabled !== true || status?.running !== true || status?.connected !== true || status?.available === false || status?.accepting === false || status?.stopping === true || status?.error || status?.protocol !== 1) {
+    throw new SpError("SP_BRIDGE_NOT_CONNECTED", "先在任务台设置中连接 SP 配套插件，并确认服务正常运行。");
+  }
+  if (!versionAtLeast(status.pluginVersion, minimum)) {
+    throw new SpError("SP_BRIDGE_UPGRADE_REQUIRED", `${feature}需要 SP 配套插件 ${minimum} 或更新正式版，请先在任务台设置中更新插件。`);
+  }
+}
+
 function changes(args, kind) {
   const body = {};
   if (args.title !== undefined) body.title = text(args.title, "title");
@@ -114,18 +132,18 @@ export async function registerStructureTools(sdk, { bridge, guard, ok }) {
     const project = kind === "projects";
     const singular = project ? "project" : "tag";
     const idKey = `${singular}Id`;
-    const actions = project ? ["list", "get", "create", "update", "delete"] : ["list", "get", "create", "update"];
+    const actions = project ? ["list", "get", "create", "update", "delete", "archive", "restore"] : ["list", "get", "create", "update"];
     const editKeys = ["title", "icon", "color", ...(project ? ["isEnableBacklog", "isHiddenFromMenu"] : [])];
     await registerAppTool(sdk, {
       name: `sp_tasks_${kind}`,
       description: project
-        ? "通过使用 SP 官方 API 的配套插件查询、新建、改名项目和修改图标/颜色/积压区/菜单显示。先 list/get 取得精确 projectId，不猜 ID，不自动复用同名项目。删除必须是用户明确要求，confirmTitle 与现名完全一致并且 allowCascade:true；即使当前可见为空，也可能含无法完整验证的归档任务，必须先说明将级联删除任务、笔记、重复规则等全部项目内容。收件箱不可修改或删除。不提供项目归档或全局配置。"
+        ? "通过使用 SP 官方 API 的配套插件查询、新建、改名项目和修改图标/颜色/积压区/菜单显示。先 list/get 取得精确 projectId，不猜 ID，不自动复用同名项目。删除必须是用户明确要求，confirmTitle 与现名完全一致并且 allowCascade:true，还必须在宿主确认框中由用户确认；缺少确认或取消时不删除。即使当前可见为空，也可能含无法完整验证的归档任务，必须先说明将级联删除任务、笔记、重复规则等全部项目内容。收件箱不可修改或删除。archive 从菜单隐藏项目，restore 恢复；都需要 expectedTitle 与当前完整名称完全一致；收件箱不能归档；仍不提供全局配置。"
         : "通过使用 SP 官方 API 的配套插件查询、新建、改名标签和修改图标/颜色。先 list/get 取得精确 tagId；名称必须唯一，不能修改 TODAY 内置标签。公开插件没有删除标签接口，本工具不提供 delete。任务上的标签关联仍用 sp_tasks_update。",
       parameters: {
         type: "object", additionalProperties: false, required: ["action"],
         properties: {
           action: { type: "string", enum: actions },
-          [idKey]: { type: "string", description: "get/update/delete 使用的精确 ID，先 list 查询。" },
+          [idKey]: { type: "string", description: "get/update/delete/archive/restore 使用的精确 ID，先 list 查询。" },
           title: { type: "string", maxLength: 240, description: "create 必填，update 可改名；不允许重名。" },
           icon: { type: "string", maxLength: 80, description: "Material 图标名，例如 folder；空串清除。" },
           color: { type: "string", description: project ? "#RRGGBB 或 rgb(r, g, b) 颜色，后者转成 #RRGGBB 写入；空串恢复 SP 默认项目色。" : "#RRGGBB 或 rgb(r, g, b) 颜色，后者转成 #RRGGBB 写入；空串清除。" },
@@ -133,6 +151,7 @@ export async function registerStructureTools(sdk, { bridge, guard, ok }) {
             isEnableBacklog: { type: "boolean", description: "启用或关闭项目积压区。" },
             isHiddenFromMenu: { type: "boolean", description: "是否从项目菜单隐藏。" },
             includeArchived: { type: "boolean", description: "仅 list：是否包含归档项目，默认 false。" },
+            expectedTitle: { type: "string", description: "仅 archive/restore：必须与当前项目完整名称完全一致。" },
             confirmTitle: { type: "string", description: "仅 delete：必须与当前项目完整名称完全一致。" },
             allowCascade: { type: "boolean", description: "仅 delete：必须为 true 且用户明确授权级联删除全部项目内容；即使可见为空也需要。" },
           } : {}),
@@ -140,7 +159,7 @@ export async function registerStructureTools(sdk, { bridge, guard, ok }) {
           limit: { type: "integer", minimum: 1, maximum: 200, description: "仅 list：每页数量，默认 50。" },
         },
       },
-      execute: guard(async (args) => {
+      execute: guard(async (args, hostContext) => {
         if (!record(args) || !actions.includes(args.action)) fail(`action 必须是 ${actions.join(" / ")}。`);
         const action = args.action;
         if (action === "list" || action === "get") {
@@ -164,6 +183,20 @@ export async function registerStructureTools(sdk, { bridge, guard, ok }) {
           const hasMore = nextOffset < filtered.length;
           return ok({ [kind]: selected, count: selected.length, total: filtered.length, offset, hasMore, nextOffset: hasMore ? nextOffset : null });
         }
+        if (action === "archive" || action === "restore") {
+          only(args, ["action", "projectId", "expectedTitle"]);
+          const target = exactId(args.projectId, "projectId");
+          if (PROTECTED.has(target)) fail("收件箱不能归档。");
+          text(args.expectedTitle, "expectedTitle");
+          const expectedTitle = args.expectedTitle; // 精确确认只验证非空，不改写名称。
+          await requirePluginVersion(bridge, "0.7.0", "项目归档与恢复");
+          const archived = action === "archive";
+          const result = await invoke(bridge, "projects.archive", { projectId: target, expectedTitle, archived }, true);
+          if (!record(result) || result.id !== target || typeof result.isArchived !== "boolean" || result.isArchived !== archived) {
+            responseError("SP 插件未确认项目归档状态。", true);
+          }
+          return ok({ project: { id: target, title: expectedTitle, isArchived: archived }, unchanged: result.unchanged === true, completionCleared: result.completionCleared === true });
+        }
         const writing = WRITE_ACTIONS.has(action);
         only(args, action === "delete" ? ["action", idKey, "confirmTitle", "allowCascade"] : ["action", ...(action === "update" ? [idKey] : []), ...editKeys]);
         const targetId = action === "create" ? undefined : exactId(args[idKey], idKey);
@@ -172,7 +205,9 @@ export async function registerStructureTools(sdk, { bridge, guard, ok }) {
           text(args.confirmTitle, "confirmTitle");
           if (args.allowCascade !== undefined && typeof args.allowCascade !== "boolean") fail("allowCascade 必须是布尔值。");
           if (args.allowCascade !== true) fail("删除项目必须明确授权全部级联内容并设置 allowCascade:true；归档任务不一定能完整查出。");
-          const result = await invoke(bridge, "projects.delete", { projectId: targetId, confirmTitle: args.confirmTitle, allowCascade: args.allowCascade === true }, writing);
+          const body = { projectId: targetId, confirmTitle: args.confirmTitle, allowCascade: true };
+          await confirmDeletion(sdk, hostContext, { kind: "project", id: targetId, title: body.confirmTitle });
+          const result = await invoke(bridge, "projects.delete", body, writing);
           if (!record(result) || result.id !== targetId || result.deleted !== true) responseError("SP 插件未确认指定项目已删除。", true);
           return ok({ result });
         }

@@ -1,25 +1,41 @@
-// lib/date.js — 日期与「一天从 04:00 起算」的单一来源
+// lib/date.js — 日期与「一天从哪里起算」的单一来源
 //
 // 为什么时间都在这儿算，不让模型自己算：
-// 模型算「下周三」很爱错，而且它不知道本机时区、也不知道我把 04:00 当一天的界。
+// 模型算「下周三」很爱错，而且它不知道本机时区、也不知道 SP 把几点当一天的界。
 // 所以对外只收人话（今天/明天/下周三/+3d/2026-11-15），在这里一次换算成 SP 认的值。
+//
+// 日界默认 00:00，运行时由 SP 的 misc.startOfNextDayTime 覆盖（见 day-boundary.js）。
+// 两边必须用同一个界，否则「今天」会差一天：SP 把凌晨算作前一天，任务台却算今天。
 
-const DAY_START_HOUR = 4;
+let dayStartMinutes = 0;
+
+/** 设置一天的起点（当天 0 点起的分钟数，0-1439）。非法值明确抛错，不静默取整。 */
+export function setDayStartMinutes(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 1439) {
+    throw new RangeError("day start minutes must be an integer between 0 and 1439");
+  }
+  dayStartMinutes = value;
+}
+
+export function getDayStartMinutes() {
+  return dayStartMinutes;
+}
 
 export const pad2 = (n) => String(n).padStart(2, "0");
 
-/** 用户的一天从 04:00 起算：凌晨一点还在做的事算前一天。 */
+/** 逻辑日：比较与 dayRange 相同的实际日界，重复/缺失的墙上时刻也只有一个归属。 */
 export function localDay(at = new Date()) {
   const d = new Date(at.getTime());
-  d.setHours(d.getHours() - DAY_START_HOUR);
+  const boundary = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, dayStartMinutes, 0, 0);
+  if (d.getTime() < boundary.getTime()) d.setDate(d.getDate() - 1);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
 /** 某个工作日标签对应的毫秒区间 [起, 止)。 */
 export function dayRange(day) {
   const [y, m, d] = String(day).split("-").map(Number);
-  const start = new Date(y, m - 1, d, DAY_START_HOUR, 0, 0, 0).getTime();
-  const end = new Date(y, m - 1, d + 1, DAY_START_HOUR, 0, 0, 0).getTime();
+  const start = new Date(y, m - 1, d, 0, dayStartMinutes, 0, 0).getTime();
+  const end = new Date(y, m - 1, d + 1, 0, dayStartMinutes, 0, 0).getTime();
   return [start, end];
 }
 
@@ -30,7 +46,7 @@ export function dayStartMs(day) {
 
 export function shiftDay(day, days) {
   const [y, m, d] = String(day).split("-").map(Number);
-  const base = new Date(y, m - 1, d, DAY_START_HOUR, 0, 0, 0);
+  const base = new Date(y, m - 1, d, 0, dayStartMinutes, 0, 0);
   base.setDate(base.getDate() + days);
   return localDay(base);
 }

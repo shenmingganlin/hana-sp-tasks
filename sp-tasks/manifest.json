@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "sp-tasks",
   "name": "任务台",
-  "version": "0.11.4",
-  "description": "把 Super Productivity 接进对话：管理任务、排期、工时、重复规则、笔记和习惯；内置扩展管理项目、标签、结构、计数器、工作上下文、链接附件、应用内快捷键、界面命令和常用偏好。",
+  "version": "0.16.1",
+  "description": "把 Super Productivity 接进对话：管理任务、排期、工时、重复规则、笔记和习惯；内置扩展管理项目（含归档）、标签、结构、计数器、工作上下文、链接附件、应用内快捷键、界面命令、常用与全局偏好和更多排序，并可选择开启受限的界面自动化。",
   "entry": "index.js",
   "icon": "assets/icon.svg",
   "capabilities": [
@@ -13,6 +13,7 @@
     "app/hooks.agent-pre-step",
     "app/runtime.execute",
     "app/runtime.native",
+    "app/runtime.local-machine",
     "app/runtime.network",
     "app/ui.clipboard-write",
     "app/ui.open-external"
@@ -56,6 +57,18 @@
             "type": "boolean",
             "title": "桌面卡片跟随 Hana 主题",
             "description": "让本机的「SP 桌面卡片」跟着 Hana 当前主题换皮肤。只对装了桌面卡片的电脑有效。",
+            "default": false
+          },
+          "enableUiAutomation": {
+            "type": "boolean",
+            "title": "允许实验性界面自动化",
+            "description": "打开后，任务台才允许在 SP 自己的页面里执行界面操作。当前版本只提供只读的页面结构探测；番茄钟、删标签、新建计数器、重复高级字段和看板等界面操作尚未接入，打开本开关也不会解锁它们。依赖 SP 页面结构，SP 升级后可能失效。默认关闭。",
+            "default": false
+          },
+          "bridgeIsolated": {
+            "type": "boolean",
+            "title": "桥接改用 local-machine 运行模式",
+            "description": "默认 native，使用专用运行身份；只有宿主明确报告身份未就绪，才检查官方初始化流程。local-machine 使用当前账户权限，无文件系统隔离，不适合隔离秘密。设置页中选择并明确确认后才会切换，切换重启桥接但沿用原配对；两种模式都仍需对应的 Hana 运行授权。默认关闭。",
             "default": false
           }
         }

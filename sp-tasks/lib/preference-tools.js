@@ -1,5 +1,6 @@
 import { SpError } from "./sp.js";
 import { invalidateNotice } from "./notice.js";
+import { applyDayBoundary, parseDayStartTime } from "./day-boundary.js";
 import { registerAppTool } from "./tool-registration.js";
 import { versionAtLeast } from "./capabilities.js";
 import { PREFERENCE_SECTIONS, PREFERENCE_FIELDS, PREFERENCE_PROPERTIES, PREFERENCE_MINIMUM_VERSIONS, validatePreferenceCommand, projectPreferences } from "./preferences-contract.js";
@@ -22,12 +23,12 @@ const preferenceResponseError = (writing) => {
 export async function registerPreferenceTools(sdk, { bridge, guard, ok }) {
   await registerAppTool(sdk, {
     name: "sp_tasks_preferences",
-    description: "get读取白名单分区；update必须带刚读取的完整settings作为expected及非空updates。sound/focusMode/schedule需SP扩展0.3.0，分别为提示音、专注背景音、上下班和午休时段。pomodoro/focusDefaults/takeABreak需0.4.0：番茄钟四参数、专注行为、休息提醒与锁屏/全屏遮罩。display/taskBehavior/timeTracking/reminderDefaults需0.5.0：显示、任务行为、默认估时和计时提醒、任务提醒默认值。自动加入今天可影响正在计时的未排期任务；自动完成父任务和自动下一项会影响后续完成事件，可能开始下一任务计时；提醒设置可能弹窗或前置窗口。时长单位均为毫秒，0的实际含义见字段说明。pomodoro不重设当前计时或周期，专注设置可影响下一次转换。开启takeABreak或缩短阈值可能在当前计时期间触发提醒及锁屏/全屏，关闭不保证撤销已排队动作。defaultTaskRemindOption不改已有提醒；SP删除确认开关不免除工具删除授权。全局偏好可能同步到其他设备；完整expected用于检查已改字段，冲突或结果未知先get。字段缺失或类型不符会明确报不支持，不猜默认值。不提供任意dispatch、凭据、日界线、快捷键或会话启停。",
+    description: "get读取白名单分区；update必须带刚读取的完整settings作为expected及非空updates。sound/focusMode/schedule需SP扩展0.3.0，分别为提示音、专注背景音、上下班和午休时段。pomodoro/focusDefaults/takeABreak需0.4.0：番茄钟四参数、专注行为、休息提醒与锁屏/全屏遮罩。display/taskBehavior/timeTracking/reminderDefaults需0.5.0：显示、任务行为、默认估时和计时提醒、任务提醒默认值。misc/localization/appFeatures需0.7.0：misc只写startOfNextDayTime（一天从几点起算，任务台随之改用同一日界）；localization写一周首日与日期格式，lng不可写；appFeatures只切七个界面功能开关，不改数据。自动加入今天可影响正在计时的未排期任务；自动完成父任务和自动下一项会影响后续完成事件，可能开始下一任务计时；提醒设置可能弹窗或前置窗口。时长单位均为毫秒，0的实际含义见字段说明。pomodoro不重设当前计时或周期，专注设置可影响下一次转换。开启takeABreak或缩短阈值可能在当前计时期间触发提醒及锁屏/全屏，关闭不保证撤销已排队动作。defaultTaskRemindOption不改已有提醒；SP删除确认开关不免除工具删除授权。全局偏好可能同步到其他设备；完整expected用于检查已改字段，冲突或结果未知先get。字段缺失或类型不符会明确报不支持，不猜默认值。不提供任意dispatch、凭据、快捷键或会话启停。",
     parameters: {
       type: "object", additionalProperties: false, required: ["action", "section"],
       properties: {
         action: { type: "string", enum: ["get", "update"] },
-        section: { type: "string", enum: PREFERENCE_SECTIONS, description: "focusDefaults映射focusMode行为字段；focusMode仅背景音。display映射misc显示字段，taskBehavior映射tasks，reminderDefaults映射reminder，timeTracking同名。takeABreak包含当前时段可能触发的锁屏和全屏设置；每次更新前读取所选分区的完整settings。" },
+        section: { type: "string", enum: PREFERENCE_SECTIONS, description: "focusDefaults映射focusMode行为字段；focusMode仅背景音。display映射misc显示字段，taskBehavior映射tasks，reminderDefaults映射reminder，timeTracking同名；misc只含startOfNextDayTime，localization不含界面语言，appFeatures只含界面功能开关。takeABreak包含当前时段可能触发的锁屏和全屏设置；每次更新前读取所选分区的完整settings。" },
         updates: { type: "object", additionalProperties: false, minProperties: 1, properties: PREFERENCE_PROPERTIES, description: "仅update：所选分区的白名单变更。不能跨分区。" },
         expected: { type: "object", additionalProperties: false, properties: PREFERENCE_PROPERTIES, description: "仅update且必填：get刚返回的完整settings，原样传入。" },
       },
@@ -50,8 +51,15 @@ export async function registerPreferenceTools(sdk, { bridge, guard, ok }) {
       try { result = await bridge.execute(op, body); }
       catch (cause) {
         const code = typeof cause?.code === "string" && /^SP_[A-Z0-9_]{1,80}$/.test(cause.code) ? cause.code : "SP_BRIDGE_ERROR";
-        const error = new SpError(code, "SP 偏好设置请求未能确认完成。请先重新读取当前设置，不要自动重试更新。");
-        if (cause?.outcomeUnknown === true) error.outcomeUnknown = true;
+        // 同一错误码也可能来自写后读回；只有执行器未标记结果未知时才能保证未写入。
+        const unknown = cause?.outcomeUnknown === true;
+        const message = !unknown && code === "SP_PREFERENCES_UNSUPPORTED"
+          ? "当前 SP 没有这个偏好分区。appFeatures 这类界面功能开关需要 SP 20 或更新版本；没有写入任何东西。"
+          : !unknown && code === "SP_PREFERENCES_CONFLICT"
+            ? "偏好已被修改，请先重新读取当前设置，再决定是否更新。没有写入任何东西。"
+            : "SP 偏好设置请求未能确认完成。请先重新读取当前设置，不要自动重试更新。";
+        const error = new SpError(code, message);
+        if (unknown) error.outcomeUnknown = true;
         throw error;
       } finally { if (writing) invalidateNotice(); }
       if (result?.section !== body.section) preferenceResponseError(writing);
@@ -60,6 +68,11 @@ export async function registerPreferenceTools(sdk, { bridge, guard, ok }) {
       catch { preferenceResponseError(writing); }
       if (writing && (typeof result.unchanged !== "boolean" || result.verification !== "applied-state" ||
           PREFERENCE_FIELDS[body.section].some((key) => settings[key] !== (Object.hasOwn(body.updates, key) ? body.updates[key] : body.expected[key])))) preferenceResponseError(true);
+      // 日界线刚改完就生效，否则本轮剩下的工具还会按旧的界算「今天」。
+      if (writing && body.section === "misc" && Object.hasOwn(body.updates, "startOfNextDayTime")) {
+        const minutes = parseDayStartTime(settings.startOfNextDayTime);
+        if (minutes !== null) applyDayBoundary(minutes);
+      }
       return ok({ section: body.section, settings, ...(writing ? { unchanged: result.unchanged, verification: "applied-state" } : {}) });
     }),
   });

@@ -4,12 +4,16 @@ import { validateWorkContextCommand } from "./work-context-contract.js";
 import { validateUiControlCommand } from "./ui-control-contract.js";
 import { validateAttachmentCommand } from "./attachments-contract.js";
 import { validateKeyboardCommand } from "./keyboard-contract.js";
+import { isReadOp, validateUiAutomationCommand } from "./ui-automation-contract.js";
+import { validateProjectArchiveCommand } from "./project-archive-contract.js";
+import { validateOrderCommand } from "./order-contract.js";
+export { isReadOp } from "./ui-automation-contract.js";
 
 export const BRIDGE_PORT = 3877;
 export const BRIDGE_PROTOCOL = 1;
 export const BRIDGE_READY = "SP_BRIDGE_READY";
 export const BRIDGE_AUTH_FILE = "bridge/runtime-auth.json";
-const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
+const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "projects.archive", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "ui.configure", "ui.probe", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
 export const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 export class HttpError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }
@@ -39,6 +43,10 @@ function taskIds(value) {
 }
 export function validateCommand(op, args) {
   if (!OPS.has(op)) bad("Unsupported bridge operation.");
+  if (op === "ui.configure" || op === "ui.probe") {
+    try { validateUiAutomationCommand(op, args); } catch (error) { bad(error.message); }
+    return { op, args };
+  }
   if (op === "ui.command" || op.startsWith("attachments.") || op.startsWith("keyboard.")) {
     try {
       if (op === "ui.command") validateUiControlCommand(op, args);
@@ -56,6 +64,10 @@ export function validateCommand(op, args) {
   }
   if (op.startsWith("preferences.")) {
     try { validatePreferenceCommand(op, args); } catch (error) { bad(error.message); }
+    return { op, args };
+  }
+  if (op === "projects.archive") {
+    try { validateProjectArchiveCommand(args); } catch (error) { bad(error.message); }
     return { op, args };
   }
   if (op === "tasks.reparent") {
@@ -80,13 +92,7 @@ export function validateCommand(op, args) {
     return { op, args };
   }
   if (op.startsWith("taskOrder.")) {
-    keys(args, op === "taskOrder.list" ? ["contextType", "contextId"] : ["contextType", "contextId", "taskIds", "expectedTaskIds"]);
-    if (!["project", "task"].includes(args.contextType)) bad("Task order requires a project or parent-task context.");
-    exactId(args.contextId);
-    if (op === "taskOrder.update") {
-      taskIds(args.taskIds); taskIds(args.expectedTaskIds);
-      if (args.taskIds.length !== args.expectedTaskIds.length || args.taskIds.some((id) => !args.expectedTaskIds.includes(id))) bad("Task reordering must preserve the complete task set.");
-    }
+    try { validateOrderCommand(op, args); } catch (error) { bad(error.message); }
     return { op, args };
   }
   if (op.startsWith("selection.")) {

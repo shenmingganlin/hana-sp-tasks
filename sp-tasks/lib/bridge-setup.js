@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { bridgeCompatibility, capabilityCatalog, BUNDLED_PLUGIN_VERSION, RECOMMENDED_PLUGIN_VERSION, RUNTIME_PERMISSIONS } from "./capabilities.js";
+import { projectPairing } from "./pairing-state.js";
+import { projectRecovery } from "./recovery-projection.js";
 
 const PACKAGE_ROOT = new URL("../assets/companion/", import.meta.url);
 const FILE_NAME = "hana-sp-bridge.zip";
@@ -49,46 +51,95 @@ export async function writeBundledPlugin({ sdk, dir, loadPlugin = readBundledPlu
   return { path: target, fileName: plugin.fileName, size: bytes.length, sha256: plugin.sha256 };
 }
 
+function waitingMessage(code) {
+  if (code === "SP_BRIDGE_STARTING") return "SP 扩展连接仍在启动，首次启动可能要一分钟；稍后刷新会沿用同一个进程。";
+  if (code === "SP_BRIDGE_STOPPING") return "SP 扩展连接正在停止，等它停完再重新启用。";
+  return null;
+}
+
+/** Only an explicit identity code establishes identity readiness; generic failures do not. */
+function nativeIdentityState(error) {
+  if (!error) return "not-checked";
+  if (error.code === "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY") {
+    return { state: "not-ready", hint: "宿主明确报告 native 身份未就绪。请核实 Hana 官方身份状态；仅在确认需要且获得授权后初始化。" };
+  }
+  // 能力被拒是另一回事：身份可能好着，只是权限没批。
+  if (error.code === "APP_RUNTIME_NATIVE_DENIED") return "not-permitted";
+  return "not-checked";
+}
+
 function safeStatus(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid bridge status.");
   const status = {};
   for (const key of ["available", "configured", "enabled", "running", "connected"]) status[key] = value[key] === true;
-  for (const key of ["accepting", "stopping"]) if (typeof value[key] === "boolean") status[key] = value[key];
+  for (const key of ["accepting", "stopping", "transitioning"]) if (typeof value[key] === "boolean") status[key] = value[key];
+  for (const key of ["desiredProfile", "observedProfile"]) if (["native", "local-machine"].includes(value[key])) status[key] = value[key];
   status.runtimeState = ["starting", "ready", "stopping", "stopped", "failed"].includes(value.runtimeState) ? value.runtimeState : null;
   status.pluginVersion = typeof value.pluginVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(value.pluginVersion) ? value.pluginVersion : null;
   status.protocol = Number.isSafeInteger(value.protocol) ? value.protocol : null;
   status.lastSeen = Number.isSafeInteger(value.lastSeen) && value.lastSeen >= 0 ? value.lastSeen : null;
   if (value.error) status.error = {
     code: typeof value.error.code === "string" && /^[A-Z][A-Z0-9_]{0,99}$/.test(value.error.code) ? value.error.code : "SP_BRIDGE_STATUS_UNAVAILABLE",
-    message: "SP 扩展连接尚未就绪，请检查 Hana 运行权限、Windows native 身份配置与本机端口。",
+    // 原始错误信息可能带令牌或路径，所以一律改写；但改写文案要跟错误种类对上。
+    // 「正在启动 / 正在停止」是正常过渡，配上「检查运行权限」会让人以为装坏了。
+    message: waitingMessage(value.error.code) || "SP 扩展连接尚未就绪，请查看当前模式的连接诊断；现有配对凭据保留。",
   };
   return status;
 }
 
-export function createBridgeSetup({ bridge, version, extensions = [], loadPlugin = readBundledInfo, platform = process.platform }) {
-  return async () => {
+export function createBridgeSetup({ bridge, version, extensions = [], uiAutomation = async () => ({ enabled: false, missingGroups: [] }), sp20Probe = async () => undefined, loadPlugin = readBundledInfo, platform = process.platform }) {
+  return async ({ connectionOnly = false } = {}) => {
     const [statusResult, pluginResult] = await Promise.allSettled([
       Promise.resolve().then(() => bridge.status()).then(safeStatus), Promise.resolve().then(() => loadPlugin()),
     ]);
+    const safeFailureCodes = new Set(["SP_BRIDGE_RUNTIME_CONFLICT", "SP_BRIDGE_STOP_UNCONFIRMED",
+      "APP_RUNTIME_SANDBOX_UNAVAILABLE", "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY",
+      "APP_RUNTIME_LOCAL_MACHINE_DENIED", "APP_RUNTIME_NATIVE_DENIED"]);
+    const failureCode = safeFailureCodes.has(statusResult.reason?.code) ? statusResult.reason.code : "SP_BRIDGE_STATUS_UNAVAILABLE";
     const status = statusResult.status === "fulfilled" ? statusResult.value : {
       available: false, configured: false, enabled: false, running: false, connected: false, pluginVersion: null, protocol: 1,
-      error: { code: "SP_BRIDGE_STATUS_UNAVAILABLE", message: "无法检查 SP 扩展连接，请重新加载任务台后检查。" },
+      error: { code: failureCode, message: "无法检查 SP 扩展连接，请重新加载任务台后检查。" },
     };
     const plugin = pluginResult.status === "fulfilled" ? pluginResult.value.plugin : {
       available: false, id: "hana-sp-bridge", name: "Hana 任务台 SP 扩展", version: null,
       minimumCompatibleVersion: RECOMMENDED_PLUGIN_VERSION,
       error: "内置扩展包缺失或校验失败，请通过 Hana 正常更新任务台后再下载。",
     };
+    const pairing = projectPairing(status);
+    const observed = { ...status, connected: pairing.connected };
+    const ui = connectionOnly ? {} : await Promise.resolve().then(() => uiAutomation(observed)).catch(() => ({ enabled: false, missingGroups: ["core"] }));
+    // SP 没有版本查询接口，只能试读 appFeatures 这个 SP 20 独有的分区。
+    const sp20Features = connectionOnly ? undefined : await Promise.resolve().then(() => sp20Probe(observed)).catch(() => undefined);
+    const identity = nativeIdentityState(status.error);
+    const requirements = {
+      nativeAvailable: status.available === true,
+      nativeIdentity: typeof identity === "string" ? identity : identity.state,
+      ...typeof identity === "string" ? {} : { nativeIdentityHint: identity.hint },
+      platform, permissions: [...RUNTIME_PERMISSIONS],
+    };
+    const compatibility = bridgeCompatibility(observed);
     return {
-      app: { version }, plugin, bridge: status, compatibility: bridgeCompatibility(status),
-      requirements: { nativeAvailable: status.available === true, nativeIdentity: "not-checked", platform, permissions: [...RUNTIME_PERMISSIONS] },
-      capabilities: capabilityCatalog(status, extensions),
+      app: { version }, plugin, bridge: observed, pairing, compatibility,
+      recovery: projectRecovery({ bridge: observed, pairing, requirements, compatibility }),
+      // A connection-only read never probed UI state; report null (unknown) rather
+      // than "off", so the page never downgrades an enabled automation to disabled.
+      settings: { enableUiAutomation: ui?.enabled === true },
+      requirements,
+      capabilities: capabilityCatalog(observed, extensions, {
+        uiAutomationEnabled: ui?.enabled === true,
+        uiAutomationKnown: !connectionOnly,
+        uiMissingGroups: Array.isArray(ui?.missingGroups) ? ui.missingGroups : ["core"],
+        // 只有真的拿到探针时才传；没探过就别把未知当成「不兼容」。
+        uiSupported: typeof ui?.supported === "boolean" ? ui.supported : undefined,
+        sp20Features: typeof sp20Features === "boolean" ? sp20Features : undefined,
+      }),
     };
   };
 }
 
 export function registerBridgeSetupRoutes(app, { setup, loadPlugin = readBundledPlugin }) {
   app.get("/bridge/setup", async (c) => c.json({ ok: true, ...await setup() }));
+  app.get("/bridge/connection", async (c) => c.json({ ok: true, ...await setup({ connectionOnly: true }) }));
   app.get("/bridge/plugin.zip", async (c) => {
     try {
       const { bytes } = await loadPlugin();

@@ -1,7 +1,7 @@
 // 日期/时长解析的回归测试。这些是人话→SP 值的唯一换算点，错一天就全盘皆错。
 // 跑法：node tests/sp-tasks/date.mjs
 import assert from "node:assert/strict";
-import { resolveDay, resolveDuration, resolveMoment, localDay, shiftDay, dayRange } from "../../sp-tasks/lib/date.js";
+import { resolveDay, resolveDuration, resolveMoment, localDay, shiftDay, dayRange, setDayStartMinutes } from "../../sp-tasks/lib/date.js";
 
 const BASE = "2026-10-30"; // 周五
 
@@ -109,7 +109,8 @@ assert.equal(new Date(exact.ms).getHours(), 14);
 assert.equal(resolveMoment("明天", BASE).ok, false, "没时刻要拒绝，转去用 dueDay");
 assert.equal(resolveMoment("明天 25:00", BASE).ok, false, "25 点不合法");
 
-// 11. 日界：04:00 起算
+// 11. 日界：04:00 起算（日界可配置，默认 00:00，这里显式设成 04:00）
+setDayStartMinutes(240);
 assert.equal(localDay(new Date(2026, 9, 30, 3, 59)), "2026-10-29", "凌晨 3:59 算前一天");
 assert.equal(localDay(new Date(2026, 9, 30, 4, 0)), "2026-10-30", "04:00 算今天");
 assert.equal(localDay(new Date(2026, 9, 30, 23, 30)), "2026-10-30");
@@ -118,6 +119,7 @@ assert.equal(localDay(new Date(2026, 9, 30, 23, 30)), "2026-10-30");
 const [start, end] = dayRange("2026-10-30");
 assert.equal(new Date(start).getHours(), 4, "区间从 04:00 起");
 assert.equal(end - start, 86400000);
+setDayStartMinutes(0);
 
 // 13. shiftDay 跨月跨年
 assert.equal(shiftDay("2026-10-31", 1), "2026-11-01");

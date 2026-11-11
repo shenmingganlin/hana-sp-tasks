@@ -1,4 +1,28 @@
-# Hana SP Bridge 0.6.0
+# Hana SP Bridge 0.8.1
+
+0.8.1 republishes the compatible 0.8.0 attachment interface with an explicit
+metadata-only path contract: plugin and bridge never probe attachment targets.
+Task Desk 0.16.1 also requires host confirmation for project/counter deletion.
+
+0.8.0 adds FILE task attachments: `attachments.add` with `kind: "file"` records a
+local file path as a `type: "FILE"` attachment row (id prefix `hana-file-`),
+deduplicates by normalized path, and lets `attachments.remove` delete either a
+link or a file row. Both plugin and bridge only check the path's string shape:
+an absolute path without UNC prefixes (including mixed separators), control
+characters or a trailing separator. Neither resolves or probes the attachment
+target; reparse points and mapped drives can lead to network access even when
+a path looks local. The original path is stored unchanged. Existence, regular
+file type, size and readability are not guaranteed: missing, directory or large
+file paths may be stored, and usability is checked only when the user explicitly
+opens the attachment in SP. The default title is the basename.
+File rows are listed back with `id` and `title` only, never the local path.
+Executable/script extensions are recorded but Super Productivity's own
+`openPath` guard refuses to launch them, so those cards open nothing.
+
+0.7.0 adds the project archive operation, backlog/tag task ordering, the
+`misc` / `localization` / `appFeatures` preference sections, and an opt-in UI
+probe (`ui.configure` / `ui.probe`). The probe only reports whether known
+selectors resolve; it never clicks or types.
 
 0.6.0 long-polls: after the bridge answers a poll with `longPoll: true`, the
 plugin sends `wait: true` and the bridge holds the request until a command
@@ -11,7 +35,7 @@ SP restart is needed by this plugin.
 
 ## Build and install
 
-1. Download the bundled extension from Hana Task Desk 0.9.0 settings. For a
+1. Download the bundled extension from Hana Task Desk 0.13.0 settings. For a
    source build, run `node scripts/bundle-companion.mjs` in the sibling
    `sp-tasks` directory (Node 20+; no dependencies). This also embeds the ZIP
    and verified version metadata in the Hana application.
@@ -39,11 +63,20 @@ not encrypted at rest and does not protect against other local applications.
   project color resets SP's default `#29a1aa`. Disabling backlog moves its tasks
   into the regular project list through SP's own effect.
 - `projects.delete`: exact `projectId`, `allowCascade:true`, and `confirmTitle`
-  exactly matching the current name are always required. Deletion cascades to
+  exactly matching the current name are always required. Task Desk's model tool
+  also requires approval in Hana's host dialog, showing the exact ID, title and
+  cascade scope; rejection, timeout or unavailable confirmation sends no delete
+  command. The credential-bearing bridge API remains a trusted lower-level API.
+  Deletion cascades to
   tasks, backlog, subtasks, notes, repeat rules, archive and time tracking. It
   cannot be undone by this plugin. It returns observed impact counts, not a
   complete dry run: SP's archive getter can silently return an empty list on
   failure, and asynchronous archive cleanup cannot be independently confirmed.
+- `projects.archive`: sets `isArchived` through the public project update, with
+  `expectedTitle` matching the current full name. `INBOX_PROJECT` is rejected.
+  The archive flag is written once and never retried; clearing a stale completion
+  marker is a second best-effort write whose result is reported as
+  `completionCleared`, not assumed.
 - `tags.list` / `tags.create` / `tags.update`: ID-based operations on title,
   Material icon, and color; empty icon or tag color clears to null.
 - `tasks.repairCompletion`: restores one active task's exact `isDone` and
@@ -52,12 +85,17 @@ not encrypted at rest and does not protect against other local applications.
 - `counters.list` / `counters.update` / `counters.delete`: configure existing
   counters' title, icon, enabled state and button visibility. Deleting requires
   the exact current title and `allowHistoryDelete:true`, and rejects a counter
-  whose `isOn` is true. Disabling an active stopwatch pauses its counting;
+  whose `isOn` is true. Task Desk's model tool additionally requires the user's
+  approval in Hana's host dialog to delete the counter and all recorded history.
+  Disabling an active stopwatch pauses its counting;
   enabling it can resume counting. Types and historical values are not changed.
-- `taskOrder.list` / `taskOrder.update`: read or replace a complete project
-  main-list or parent-task child-list order, at most 200 IDs. The set must be
-  unchanged and `expectedTaskIds` must match the current order. Backlog is
-  preserved. Readback verifies the complete order.
+- `taskOrder.list` / `taskOrder.update`: read or replace a complete order for one
+  of four contexts: a project's main list (`project`), a parent task's children
+  (`task`), a project backlog (`backlog`), or a tag view (`tag`), at most 200 IDs.
+  The set must be unchanged and `expectedTaskIds` must match the current order.
+  A tag reorder changes `tag.taskIds` order only and never membership; a backlog
+  reorder never moves a task between backlog and main list. Readback verifies the
+  order plus both membership snapshots.
 - `selection.list` / `selection.select`: read or open a task's detail panel;
   this is not keyboard focus or starting the task timer.
 - `counterControl.list` / `counterControl.start` / `counterControl.stop`:
@@ -83,13 +121,21 @@ not encrypted at rest and does not protect against other local applications.
   explicit project order prevents the batch API from reordering unrelated roots.
 - `preferences.list` / `preferences.update`: get or change fixed fields in
   `sound`, `focusMode`, `schedule`, `pomodoro`, `focusDefaults`, `takeABreak`,
-  `display`, `taskBehavior`, `timeTracking`, or `reminderDefaults`. The four
-  new sections require 0.5.0; the focus/break sections require 0.4.0 and the original three remain
-  compatible with 0.3.0. Updates require the complete previously
+  `display`, `taskBehavior`, `timeTracking`, or `reminderDefaults`; 0.7.0 adds
+  `misc`, `localization` and `appFeatures`. The four 0.5.0 sections require
+  0.5.0, the focus/break sections require 0.4.0, the original three remain
+  compatible with 0.3.0, and the three 0.7.0 sections require 0.7.0. Updates
+  require the complete previously
   read settings as `expected`; no arbitrary section, action or metadata can be
   supplied. The fixed public configuration action includes SP's persistence
   metadata (`GLOBAL_CONFIG`, `UPD`). Readback confirms applied state; disk and
   remote synchronization completion are not independently confirmed.
+- `ui.configure` / `ui.probe`: the opt-in UI-automation gate and a read-only DOM
+  probe. `ui.configure` only flips in-memory enablement; `ui.probe` reports the
+  SP version, the interface language, and which registered selectors resolve.
+  Selectors are pinned to component names declared by SP 19.3.1; anything else
+  is reported missing rather than guessed. No click, keystroke or form write
+  exists yet, so a probe result never claims an interface action happened.
 - `ui.command`: eight fixed commands: `focus.show`, `focus.hide`,
   `addTask.show`, `addTask.hide`, `notes.toggle`, `issues.toggle`,
   `sidePanel.hide`, and `pluginPanel.hide`. These use only allowlisted public
@@ -97,11 +143,12 @@ not encrypted at rest and does not protect against other local applications.
   Closing the focus overlay cancels an unstarted preparation countdown, not
   an active session. Notes/issues toggles hide other non-task panels; hiding
   the plugin panel also clears its selection. Never blindly retry a toggle.
-- `attachments.list/add/remove`: link metadata for one exact active task.
+- `attachments.list/add/remove`: link and file-path metadata for one exact active task.
   Add/remove require `expectedRevision` from list; SHA256 includes every raw
-  attachment and hidden field. Only uniquely identified HTTP/HTTPS links are
-  editable; other entries are counted and preserved. New URLs are normalized
-  and duplicate URLs rejected. No link is fetched/opened, no local file is
+  attachment and hidden field. Only uniquely identified HTTP/HTTPS links and
+  FILE rows are editable; other entries are counted and preserved. New URLs are
+  normalized and duplicate URLs rejected; file paths are deduplicated by their
+  normalized string key without filesystem access. No link is fetched/opened, no local file is
   uploaded/downloaded/deleted. Re-read immediately before writing, then verify
   the complete array; maximum 1000 entries and 256 KiB of metadata.
 - `keyboard.list/update`: built-in application/task bindings only. Update
@@ -132,8 +179,8 @@ color likewise requires a follow-up update because SP randomizes null on add.
 If a later step fails, the operation is marked `outcomeUnknown`; it is **not**
 automatically recreated or rolled back. Inspect SP before retrying.
 
-Not provided: tag deletion, project archive/unarchive, arbitrary global
-settings or actions, counter creation, database access, arbitrary UI automation, or a
+Not provided: tag deletion, arbitrary global
+settings or actions, counter creation, database access, unbounded UI automation, or a
 claim of complete control over all SP features. The existing Hana REST tools
 continue to handle other task, repeat-rule, note and counter operations separately.
 
@@ -158,8 +205,8 @@ trigger configured lock-screen, full-screen blocking, and window-focus behavior
 during current tracking. Disabling the option does not guarantee cancellation
 of already queued actions. The full-screen blocker treats a zero duration as
 five seconds; blocker and snooze durations cannot exceed 2147483647 ms because
-SP passes them to JavaScript timers. Sync credentials, backups, the day boundary,
-and direct focus-session start/pause/cancel/complete remain excluded. These are
+SP passes them to JavaScript timers. Sync credentials, backups, and direct
+focus-session start/pause/cancel/complete remain excluded. These are
 global preferences, and SP may synchronize them to other devices. Expected-value
 checks are not atomic transactions with manual edits or sync.
 
@@ -174,9 +221,18 @@ the at-time reminder. Default reminder choices do not rewrite existing tasks
 or repeat rules; explicit REST scheduling does not necessarily use UI defaults.
 Missing or malformed fields fail instead of inventing upstream defaults.
 
+The 0.7.0 preference sections add the day boundary, localization (first day of
+week and the date-time locale) and seven interface feature switches. `misc` writes
+only `startOfNextDayTime`; SP derives its numeric `startOfNextDay` from it, and the
+task desk follows the same boundary so the two cannot disagree about "today".
+`localization` never writes `lng`: changing the interface language would break
+text-dependent selectors and change the user's UI. Its other two fields are
+nullable in SP, so an unset value is projected as `null` instead of being treated
+as a missing field, and `dateTimeLocale` accepts only SP's own lowercase allowlist.
+`appFeatures` toggles visibility only; it creates, deletes and reconfigures nothing.
+
 Remaining public API gaps include real board/column CRUD and visibility getters
-for these UI panels. File/image transfer, additional list ordering and remaining
-preferences/day-boundary adaptation are task-desk engineering gaps, not a claim
+for these UI panels. File/image transfer is a task-desk engineering gap, not a claim
 that SP lacks all corresponding capabilities.
 
 ## Completion repair

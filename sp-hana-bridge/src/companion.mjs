@@ -4,8 +4,12 @@ import { executeWorkContext } from "./work-context.mjs";
 import { executeUiControl } from "./ui-control.mjs";
 import { executeAttachments } from "./attachments.mjs";
 import { executeKeyboard } from "./keyboard.mjs";
+import { isReadOp } from "../../sp-tasks/lib/ui-automation-contract.js";
+import { executeUiAutomation } from "./ui-automation/command.mjs";
+import { validateProjectArchiveCommand } from "../../sp-tasks/lib/project-archive-contract.js";
+import { validateOrderCommand } from "../../sp-tasks/lib/order-contract.js";
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.8.1";
 export const PROTOCOL = 1;
 export const BRIDGE_URL = "http://127.0.0.1:3877";
 const SECRET_KEY = "hana.local-pairing.v1";
@@ -16,7 +20,7 @@ const MAX_CACHE_BYTES = 8 * 1048576;
 const COMPLETION_KEYS = ["isDone", "doneOn", "wontDoOn"];
 const MAX_TIMESTAMP = 8640000000000000;
 const PROTECTED = new Set(["INBOX_PROJECT", "TODAY"]);
-const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
+const OPS = new Set(["projects.list", "projects.create", "projects.update", "projects.delete", "projects.archive", "tags.list", "tags.create", "tags.update", "tasks.repairCompletion", "tasks.reparent", "counters.list", "counters.update", "counters.delete", "taskOrder.list", "taskOrder.update", "selection.list", "selection.select", "preferences.list", "preferences.update", "counterControl.list", "counterControl.start", "counterControl.stop", "workContext.list", "workContext.switch", "ui.command", "ui.configure", "ui.probe", "attachments.list", "attachments.add", "attachments.remove", "keyboard.list", "keyboard.update"]);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const record = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 
@@ -259,7 +263,39 @@ function exactOrder(value) {
   return value.map(id);
 }
 function readOrder(state, contextType, contextId) {
-  const tasks = values(state?.tasks, "tasks"), taskById = new Map(tasks.map((task) => [task.id, task]));
+  const tasks = values(state?.tasks, "tasks");
+  const taskById = new Map(tasks.map((task) => [task.id, task]));
+  if (contextType === "backlog") {
+    const project = values(state?.projects, "projects").find((row) => row.id === contextId);
+    if (!project) fail("SP_NO_PROJECT", "The backlog context does not exist.");
+    if (project.isArchived === true) fail("SP_ARCHIVED_PROJECT", "Restore this project in SP before reordering its backlog.");
+    const mainTaskIds = exactOrder(project.taskIds);
+    const main = new Set(mainTaskIds);
+    for (const taskId of mainTaskIds) {
+      const task = taskById.get(taskId);
+      if (!task || task.projectId !== contextId || task.parentId != null && task.parentId !== "") fail("SP_BAD_STATE", "The main list and task ownership disagree.");
+    }
+    const ordered = exactOrder(project.backlogTaskIds);
+    for (const taskId of ordered) {
+      const task = taskById.get(taskId);
+      if (!task || task.projectId !== contextId || task.parentId != null && task.parentId !== "" || main.has(taskId)) fail("SP_BAD_STATE", "Backlog and task ownership disagree.");
+    }
+    const listed = new Set(ordered);
+    if (tasks.some((task) => task.projectId === contextId && task.parentId == null && !main.has(task.id) && !listed.has(task.id))) fail("SP_BAD_STATE", "The backlog omits an existing task.");
+    return { contextType, contextId, taskIds: ordered, backlogTaskIds: [], mainTaskIds };
+  }
+  if (contextType === "tag") {
+    const tag = values(state?.tags, "tags").find((row) => row.id === contextId);
+    if (!tag) fail("SP_NO_TAG", "The tag order context does not exist.");
+    const ordered = exactOrder(tag.taskIds);
+    const tagMemberIds = tasks.filter((task) => Array.isArray(task.tagIds) && task.tagIds.includes(contextId)).map((task) => task.id).sort();
+    for (const taskId of ordered) {
+      const task = taskById.get(taskId);
+      if (!task || !Array.isArray(task.tagIds) || !task.tagIds.includes(contextId)) fail("SP_BAD_STATE", "Tag order and task membership disagree.");
+    }
+    if (tagMemberIds.some((taskId) => !ordered.includes(taskId))) fail("SP_BAD_STATE", "The tag order omits a task with this tag.");
+    return { contextType, contextId, taskIds: ordered, backlogTaskIds: [], tagMemberIds };
+  }
   const parent = contextType === "project" ? values(state?.projects, "projects").find((row) => row.id === contextId) : taskById.get(contextId);
   if (!parent) fail(contextType === "project" ? "SP_NO_PROJECT" : "SP_NO_TASK", "The task-order context does not exist.");
   if (contextType === "project" && parent.isArchived === true) fail("SP_ARCHIVED_PROJECT", "Restore this project in SP before reordering it.");
@@ -275,22 +311,31 @@ function readOrder(state, contextType, contextId) {
   return { contextType, contextId, taskIds: ordered, backlogTaskIds };
 }
 async function manageOrder(api, action, args, write) {
-  only(args, action === "list" ? ["contextType", "contextId"] : ["contextType", "contextId", "taskIds", "expectedTaskIds"]);
-  if (!["project", "task"].includes(args.contextType)) bad("The order context must be project or task.");
-  const contextId = id(args.contextId);
+  let input;
+  try { input = validateOrderCommand(`taskOrder.${action}`, args); }
+  catch (error) { return { ok: false, error: { code: error.code || "SP_BAD_INPUT", message: error.message } }; }
+  const { contextType, contextId } = input;
   let desired, expected;
-  if (action === "update") {
-    desired = exactOrder(args.taskIds); expected = exactOrder(args.expectedTaskIds);
-    if (desired.length !== expected.length || desired.some((taskId) => !expected.includes(taskId))) bad("Reordering must retain every task exactly once.");
-  }
-  requireApi(api, action === "update" ? ["getAppState", "reorderTasks"] : ["getAppState"]);
-  const current = readOrder(await api.getAppState(), args.contextType, contextId);
+  if (action === "update") { desired = input.taskIds; expected = input.expectedTaskIds; }
+  requireApi(api, action === "update"
+    ? contextType === "backlog" ? ["getAppState", "updateProject"]
+      : contextType === "tag" ? ["getAppState", "updateTag"]
+        : ["getAppState", "reorderTasks"]
+    : ["getAppState"]);
+  const current = readOrder(await api.getAppState(), contextType, contextId);
   if (action === "list") return { ok: true, data: current };
   if (JSON.stringify(current.taskIds) === JSON.stringify(desired)) return { ok: true, data: { ...current, unchanged: true } };
   if (JSON.stringify(current.taskIds) !== JSON.stringify(expected)) fail("SP_ORDER_CONFLICT", "Task order changed. Read it again before retrying; no reorder was written.");
-  await write(() => api.reorderTasks(desired, contextId, args.contextType));
-  const after = readOrder(await api.getAppState(), args.contextType, contextId);
-  if (JSON.stringify(after.taskIds) !== JSON.stringify(desired) || JSON.stringify(after.backlogTaskIds) !== JSON.stringify(current.backlogTaskIds)) fail("SP_VERIFY_FAILED", "SP did not confirm the complete task order and unchanged backlog.");
+  if (contextType === "backlog") await write(() => api.updateProject(contextId, { backlogTaskIds: desired }));
+  else if (contextType === "tag") await write(() => api.updateTag(contextId, { taskIds: desired }));
+  else await write(() => api.reorderTasks(desired, contextId, contextType));
+  const after = readOrder(await api.getAppState(), contextType, contextId);
+  if (JSON.stringify(after.taskIds) !== JSON.stringify(desired) ||
+      JSON.stringify(after.backlogTaskIds ?? []) !== JSON.stringify(current.backlogTaskIds ?? []) ||
+      JSON.stringify(after.mainTaskIds ?? []) !== JSON.stringify(current.mainTaskIds ?? []) ||
+      JSON.stringify(after.tagMemberIds ?? []) !== JSON.stringify(current.tagMemberIds ?? [])) {
+    fail("SP_VERIFY_FAILED", "SP did not confirm the complete order and unchanged ownership/membership.");
+  }
   return { ok: true, data: { ...after, unchanged: false } };
 }
 function selectionProjection(task) {
@@ -400,8 +445,44 @@ async function manageSelection(api, action, args, write) {
   return { ok: true, data: { selectedTask, unchanged: false } };
 }
 
+async function archiveProject(api, args, write) {
+  let input;
+  try { input = validateProjectArchiveCommand(args); }
+  catch (error) { return { ok: false, error: { code: error.code, message: error.message } }; }
+  if (input.projectId === "INBOX_PROJECT") return { ok: false, error: { code: "SP_PROTECTED_ENTITY", message: "收件箱不能归档。" } };
+  requireApi(api, ["getAppState", "updateProject"]);
+  const read = async () => values((await api.getAppState())?.projects, "projects").find((row) => row.id === input.projectId);
+  const before = await read();
+  if (!before) return { ok: false, error: { code: "SP_NO_PROJECT", message: "找不到这个项目。" } };
+  if (before.title !== input.expectedTitle) return { ok: false, error: { code: "SP_CONFIRMATION_STALE", message: "项目标题与 expectedTitle 不一致，未写入。" } };
+  // 归档已经是目标状态就直接返回。恢复则不能早退：项目可能本来就没归档，
+  // 但还留着上次归档时的完成标记，早退会把「清完成标记」这一步整个跳过。
+  if (input.archived && before.isArchived === true) {
+    return { ok: true, data: { id: input.projectId, isArchived: true, unchanged: true, completionCleared: false } };
+  }
+  let unchanged = true;
+  if (before.isArchived !== input.archived) {
+    // One write only for the archive flag. Never retry this after a transport error.
+    await write(() => api.updateProject(input.projectId, { isArchived: input.archived }));
+    unchanged = false;
+  }
+  let after = await read();
+  if (!after || after.isArchived !== input.archived) fail("SP_VERIFY_FAILED", "SP 未确认项目归档状态，请先查询。");
+  let completionCleared = false;
+  if (!input.archived && (after.isDone === true || after.doneOn != null)) {
+    try {
+      await write(() => api.updateProject(input.projectId, { isDone: false, doneOn: null }));
+    } catch { /* best-effort; verify below */ }
+    after = await read();
+    completionCleared = after?.isDone !== true && after?.doneOn == null;
+    unchanged = false;
+  }
+  return { ok: true, data: { id: input.projectId, isArchived: after.isArchived, unchanged, completionCleared } };
+}
+
 export function createCommandExecutor(api) {
   let tail = Promise.resolve();
+  const uiState = { enabled: false };
   async function execute(op, args, isCancelled) {
     let attempted = false;
     let createdId;
@@ -414,8 +495,10 @@ export function createCommandExecutor(api) {
       if (op.startsWith("counterControl.")) return { ok: true, data: await executeCounterControl(api, op, args, { write, fail }) };
       if (op.startsWith("workContext.")) return { ok: true, data: await executeWorkContext(api, op, args, { write, fail }) };
       if (op === "ui.command") return { ok: true, data: await executeUiControl(api, op, args, { write, fail }) };
+      if (op.startsWith("ui.") && op !== "ui.command") return { ok: true, data: await executeUiAutomation(api, op, args, uiState, { fail }) };
       if (op.startsWith("attachments.")) return { ok: true, data: await executeAttachments(api, op, args, { write, fail }) };
       if (op.startsWith("keyboard.")) return { ok: true, data: await executeKeyboard(api, op, args, { write, fail }) };
+      if (op === "projects.archive") return await archiveProject(api, args, write);
       if (op === "tasks.repairCompletion") return await repairCompletion(api, args, write);
       if (op === "tasks.reparent") return await reparentTask(api, args, write);
       if (op.startsWith("counters.")) return await manageCounters(api, op.split(".")[1], args, write);
@@ -577,8 +660,8 @@ export function createBridgeClient(api, env = {}) {
     // Reserve the maximum result before executing: receipts for writes are never evicted.
     if (cache.size >= MAX_RECEIPTS || cacheBytes + fingerprintBytes + MAX_RESULT_BYTES + 1024 > MAX_CACHE_BYTES) return { ok: false, error: { code: "SP_SESSION_LIMIT", message: "Reload the plugin after checking pending commands; the session deduplication limit was reached. No operation was executed." } };
     let result = command.expiresAt <= now() ? { ok: false, error: { code: "SP_COMMAND_EXPIRED", message: "Command expired without being executed." } } : await execute(command.op, command.args, () => isCancelled() || command.expiresAt <= now());
-    if (new TextEncoder().encode(JSON.stringify(result)).length > MAX_RESULT_BYTES) result = { ok: false, error: { code: "SP_BRIDGE_RESULT_TOO_LARGE", message: "The result exceeds the bridge limit. No operation was repeated; inspect SP before retrying." }, ...(!command.op.endsWith(".list") ? { outcomeUnknown: true } : {}), ...(result.createdId ? { createdId: result.createdId } : {}) };
-    const cachedResult = command.op.endsWith(".list") ? { ok: false, error: { code: "SP_READ_RESULT_UNAVAILABLE", message: "This read command already finished. Submit a new read command to get current data." } } : result;
+    if (new TextEncoder().encode(JSON.stringify(result)).length > MAX_RESULT_BYTES) result = { ok: false, error: { code: "SP_BRIDGE_RESULT_TOO_LARGE", message: "The result exceeds the bridge limit. No operation was repeated; inspect SP before retrying." }, ...(!isReadOp(command.op) ? { outcomeUnknown: true } : {}), ...(result.createdId ? { createdId: result.createdId } : {}) };
+    const cachedResult = isReadOp(command.op) ? { ok: false, error: { code: "SP_READ_RESULT_UNAVAILABLE", message: "This read command already finished. Submit a new read command to get current data." } } : result;
     cache.set(command.id, { fingerprint, result: cachedResult });
     cacheBytes += fingerprintBytes + new TextEncoder().encode(JSON.stringify(cachedResult)).length + command.id.length * 2 + 128;
     return result;
@@ -613,7 +696,7 @@ export function createBridgeClient(api, env = {}) {
           commandCheck(command);
           pending = true;
           const result = await consume(command, () => !alive());
-          reportIsWrite = !command.op.endsWith(".list");
+          reportIsWrite = !isReadOp(command.op);
           reportRejected = false;
           report = { clientId, id: command.id, result };
         }

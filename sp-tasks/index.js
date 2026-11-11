@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { SpError, sp, readConfig } from "./lib/sp.js";
 import { buildOverview, normalizeTaskInput, resolveNamedEntity, summarizeTask, taskIsOverdue, taskIsPlannedForDay } from "./lib/view.js";
 import { localDay, resolveDay, resolveDuration } from "./lib/date.js";
+import { refreshDayBoundary } from "./lib/day-boundary.js";
 import { dateProperties, pageOf, taskDateFields, taskIds } from "./lib/task-input.js";
 import { registerFeatureTools } from "./lib/features.js";
 import { registerStructureTools } from "./lib/structure-tools.js";
@@ -21,15 +22,18 @@ import { registerWorkContextTools, WORK_CONTEXT_CAPABILITIES } from "./lib/work-
 import { registerUiControlTools, UI_CONTROL_CAPABILITIES } from "./lib/ui-control-tools.js";
 import { registerAttachmentTools, ATTACHMENT_CAPABILITIES } from "./lib/attachments-tools.js";
 import { registerKeyboardTools, KEYBOARD_CAPABILITIES } from "./lib/keyboard-tools.js";
+import { registerUiAutomationTools } from "./lib/ui-automation-tools.js";
+import { projectUiProbe } from "./lib/ui-automation.js";
 import { createBridgeClient } from "./lib/bridge-client.js";
 import { createBridgeSetup, registerBridgeSetupRoutes, writeBundledPlugin } from "./lib/bridge-setup.js";
 import * as desktopTheme from "./lib/desktop-theme.js";
-import { registerCapabilityTool } from "./lib/capabilities.js";
+import { registerCapabilityTool, versionAtLeast } from "./lib/capabilities.js";
 import { registerAppTool } from "./lib/tool-registration.js";
 import { createTaskManager } from "./lib/archive-management.js";
 import { injectNotice } from "./lib/inject.js";
-import { readNotice, invalidateNotice } from "./lib/notice.js";
+import { invalidateNotice } from "./lib/notice.js";
 import { diagnose } from "./lib/diagnose.js";
+import { checkRestConnection } from "./lib/connection-health.js";
 
 export const name = "sp-tasks";
 
@@ -72,9 +76,12 @@ const guardWithSdk = (sdk, work) => async (args) => {
 export default defineApp(async (sdk) => {
   const sdkRef = sdk;
   const guard = (work) => guardWithSdk(sdk, work);
-  const bridge = createBridgeClient(sdk);
-  const bridgeGuard = (work) => async (args = {}) => {
-    try { return await work(args); }
+  // 设置页里勾了「改用 local-machine」就整档换掉。读一次即可，之后由设置路由更新。
+  let isolatedRun = false;
+  try { isolatedRun = (await readConfig(sdk)).bridgeIsolated === true; } catch { isolatedRun = false; }
+  const bridge = createBridgeClient(sdk, { isolated: isolatedRun });
+  const bridgeGuard = (work) => async (args = {}, hostContext) => {
+    try { return await work(args, hostContext); }
     catch (cause) {
       const error = cause instanceof SpError ? cause : new SpError(cause?.code || "SP_BRIDGE_ERROR", String(cause?.message || "SP 配套插件调用失败。"));
       if (cause?.outcomeUnknown === true) error.outcomeUnknown = true;
@@ -120,14 +127,57 @@ export default defineApp(async (sdk) => {
     // 读不到不影响任何功能，日志里标 unknown 已经足够。
   }
   await sdk.logger.info(`sp-tasks ${version} loaded | dataDir=${sdk.dataDir}`);
-  const bridgeSetup = createBridgeSetup({ bridge, version, extensions: [...EXTENDED_CAPABILITIES, ...PREFERENCE_CAPABILITIES, ...COUNTER_CONTROL_CAPABILITIES, ...WORK_CONTEXT_CAPABILITIES, ...UI_CONTROL_CAPABILITIES, ...ATTACHMENT_CAPABILITIES, ...KEYBOARD_CAPABILITIES] });
+  const loadBridgeSetup = createBridgeSetup({
+    bridge, version,
+    extensions: [...EXTENDED_CAPABILITIES, ...PREFERENCE_CAPABILITIES, ...COUNTER_CONTROL_CAPABILITIES, ...WORK_CONTEXT_CAPABILITIES, ...UI_CONTROL_CAPABILITIES, ...ATTACHMENT_CAPABILITIES, ...KEYBOARD_CAPABILITIES],
+    // SP 没有版本查询接口（REST 只有 health/status/tasks/projects/tags/config/
+    // task-control），所以按特征探测：appFeatures 分区读得到就是 SP 20+。
+    // 扩展版本不够时别去试，那会得到误导性的「没有这个分区」。
+    sp20Probe: async (status) => {
+      if (status?.enabled !== true || status.running !== true || status.connected !== true || status.protocol !== 1) return undefined;
+      if (!versionAtLeast(status.pluginVersion, "0.7.0")) return undefined;
+      try {
+        await bridge.execute("preferences.list", { section: "appFeatures" });
+        return true;
+      } catch (cause) {
+        // 只有「SP 没这个分区」才算 SP 版本不够；网络或超时是未知，不能当成没有。
+        return cause?.code === "SP_PREFERENCES_UNSUPPORTED" ? false : undefined;
+      }
+    },
+    uiAutomation: async (status) => {
+      const all = await sdk.config.getAll();
+      const enabled = all?.enableUiAutomation === true;
+      if (!enabled) return { enabled: false, missingGroups: [] };
+      if (status?.enabled !== true || status.running !== true || status.connected !== true || status.protocol !== 1 ||
+          status.error || status.stopping || status.accepting === false || !versionAtLeast(status.pluginVersion, "0.7.0")) {
+        return { enabled: true, missingGroups: [] };
+      }
+      try {
+        // Discovering capabilities is read-only; plugin activation belongs to an explicit settings write.
+        const probe = projectUiProbe(await bridge.execute("ui.probe", {}));
+        if ((await sdk.config.getAll())?.enableUiAutomation !== true) return { enabled: false, missingGroups: [] };
+        return { enabled: true, supported: probe.supported, missingGroups: probe.missingGroups };
+      } catch {
+        // A missing or disabled probe is unknown, not evidence of an unsupported SP version.
+        return { enabled: true, missingGroups: [] };
+      }
+    },
+  });
+  const bridgeSetup = async (options) => {
+    const result = await loadBridgeSetup(options);
+    const config = await sdk.config.getAll();
+    return { ...result, settings: { ...result.settings,
+      enableUiAutomation: config?.enableUiAutomation === true,
+      bridgeIsolated: config?.bridgeIsolated === true,
+    } };
+  };
 
   // ── 1. 总览 ────────────────────────────────────────────────────────────
   await registerTool({
     name: "sp_tasks_overview",
     description:
       "看 Super Productivity 当前的待办全貌：今天要做的、已过期的、收件箱里还没安排的，以及现在正在计时哪一条。" +
-      "回答「我今天有什么」「还有哪些没做」「现在在做什么」这类问题都用它。" +
+      "用于明确的待办概览、今日任务安排或当前任务计时查询，不用于天气、新闻等其他主题的卡片或总结。" +
       "返回里的 counts 是各栏数量，effort 是今天已排任务的预估与已投入时长。",
     parameters: {
       type: "object",
@@ -189,7 +239,7 @@ export default defineApp(async (sdk) => {
       }
 
       const created = await sp.createTask(sdkRef, cfg, body);
-      // 改动了 SP 就丢掉摘要缓存，否则下一轮注入的还是旧数字。
+      // 改动了 SP 就丢掉摘要缓存，避免独立读取摘要时沿用旧数字。
       invalidateNotice();
 
       // Keep creation and planning outcomes separate so a planning failure cannot cause duplicate creation.
@@ -327,6 +377,7 @@ export default defineApp(async (sdk) => {
         tagId: { type: "string", description: "精确标签 ID，与 tag 二选一；TODAY 表示 SP 今天视图。" },
         includeDone: { type: "boolean", description: "连已完成一起找，默认 false。" },
         overdueOnly: { type: "boolean", description: "只看已过计划日或真正截止日的未完成任务。" },
+        plannedFor: { type: "string", description: "只看计划在这一天执行的任务：今天/明天/下周三/2026-11-15。按 SP 的计划执行日（dueDay）或计划时刻（dueWithTime）判断，与「真正截止」无关；日界跟随任务台设置。" },
         source: {
           type: "string",
           enum: ["active", "archived", "all"],
@@ -366,12 +417,21 @@ export default defineApp(async (sdk) => {
       if (args.overdueOnly === true) {
         list = list.filter((t) => taskIsOverdue(t, today));
       }
+      // 按天筛选计划任务。日期解析失败要明确拒绝：静默退回「不筛选」会把
+      // 全部任务当成那天的计划，比报错更糟。
+      let plannedDay;
+      if (args.plannedFor !== undefined) {
+        const parsed = resolveDay(args.plannedFor);
+        if (!parsed.ok) throw new SpError("SP_BAD_DATE", parsed.error);
+        plannedDay = parsed.day;
+        list = list.filter((t) => taskIsPlannedForDay(t, plannedDay));
+      }
       if (args.includeDone !== true) list = list.filter((t) => !t.isDone);
 
       const { rows: page, ...pagination } = pageOf(list, args);
       const projectTitleOf = (id) => (projects || []).find((p) => p.id === id)?.title ?? null;
       const tasks = page.map((t) => summarizeTask(t, { projectTitleOf }));
-      return ok({ ...pagination, source, tasks });
+      return ok({ ...pagination, source, ...(plannedDay === undefined ? {} : { day: plannedDay }), tasks });
     }),
   });
 
@@ -541,25 +601,26 @@ export default defineApp(async (sdk) => {
   await registerUiControlTools(sdk, { bridge, guard: bridgeGuard, ok });
   await registerAttachmentTools(sdk, { bridge, guard: bridgeGuard, ok });
   await registerKeyboardTools(sdk, { bridge, guard: bridgeGuard, ok });
+  await registerUiAutomationTools(sdk, { bridge, guard, ok });
   await registerCapabilityTool(sdk, { setup: bridgeSetup, guard: bridgeGuard, ok });
 
-  // ── 8. 让模型天然知道 SP 上有什么 ─────────────────────────────────────
+  // ── 8. 日界线同步与旧摘要清理 ──────────────────────────────────────
   //
-  // 只在 pre-step 注入：它每轮都跑，且能碰的是消息末尾，不是提示词前缀。
-  // before-start 改 systemPrompt 会让前缀缓存整段作废，不用它。
-  //
-  // 这里刻意不做任何可能拖慢对话的事：读不到就返回空，超时就当没有。
-  // 用户说了话、模型还没开始想，这一步最多花 800ms；拿不到就静默跳过。
+  // 不再每轮读取并前置待办：无关主题也收到「今天 N 件」会干扰用户目标。
+  // 任务数据由模型在用户目标需要时通过 overview/search 等工具按需读取。
+  // 保留日界线同步；只清理本模块能确认归属的旧摘要，不按标记猜测用户原文。
   try {
     await sdk.hooks.onDecision("agent/pre-step", async ({ messages }) => {
       if (!Array.isArray(messages)) return;
-      const text = await readNotice(sdk);
-      const next = injectNotice(messages, text);
+      // 日界线按 60 秒 TTL 跟着对话刷新：只在启动读一次的话，启动时 SP 没连上就永远停在 00:00，
+      // 用户在 SP 里改了起点也永远同步不过来。不 await，读不到就算了，绝不拖慢这一轮。
+      void refreshDayBoundary(bridge).catch(() => {});
+      const next = injectNotice(messages, "");
       if (next == null) return;
       return { messages: next };
     });
   } catch (error) {
-    // 钩子不可用不该影响工具：没有感知，操作照常。
+    // 钩子不可用不该影响任务工具。
     await sdk.logger.warn(`sp-tasks: pre-step hook unavailable: ${error?.message ?? error}`);
   }
 
@@ -599,6 +660,62 @@ export default defineApp(async (sdk) => {
           return c.json({ ok: false, error: `写不了扩展包：${String(error?.message ?? error)}` }, 500);
         }
       });
+      // 换运行档要换进程：宿主不会改写已启动运行时的 profile。
+      // 停掉当前进程再按新档重起，用户的配对凭据不受影响。
+      // 保存配置必须与切档/恢复一起串行，不能让旧请求最后写回新配置。
+      let profileQueue = Promise.resolve();
+      app.post("/bridge/profile", async (c) => {
+        let body;
+        try { body = await c.req.json(); }
+        catch { return c.json({ ok: false, error: "请求体不是 JSON" }, 400); }
+        if (typeof body?.isolated !== "boolean") return c.json({ ok: false, error: "isolated 必须是布尔值" }, 400);
+        const task = profileQueue.then(async () => {
+        let previous, changed = false;
+        try {
+          previous = (await sdk.config.getAll())?.bridgeIsolated === true;
+          await bridge.setIsolated(body.isolated);
+          changed = true;
+          let status, pending = false;
+          try { status = await bridge.restore(); }
+          catch (cause) {
+            if (cause?.code !== "SP_BRIDGE_STARTING") throw cause;
+            status = await bridge.status();
+            if (status.transitioning || status.runtimeState !== "starting" ||
+                status.observedProfile !== (body.isolated ? "local-machine" : "native")) throw cause;
+            pending = true;
+          }
+          await sdk.config.set("bridgeIsolated", body.isolated);
+          return c.json({ ok: true, ...(pending ? { pending: true } : {}), ...status });
+        } catch (error) {
+          let rollbackError;
+          if (changed) {
+            try { await bridge.setIsolated(previous); await bridge.restore(); }
+            catch (cause) { rollbackError = cause; }
+          }
+          let bridgeIsolated;
+          try {
+            const saved = (await sdk.config.getAll())?.bridgeIsolated;
+            if (typeof saved === "boolean") bridgeIsolated = saved;
+            if (changed && bridgeIsolated !== previous) {
+              await sdk.config.set("bridgeIsolated", previous);
+              bridgeIsolated = (await sdk.config.getAll())?.bridgeIsolated;
+              if (bridgeIsolated !== previous) throw new Error("Rollback unconfirmed");
+            }
+          } catch (cause) { rollbackError ??= cause; }
+          const detail = error?.code === "SP_BRIDGE_STOP_UNCONFIRMED" ? "旧桥接尚未确认停止。" : "请检查 Hana 运行授权及桥接状态。";
+          const message = rollbackError || changed && bridge.isolated() !== previous || bridgeIsolated !== previous
+            ? `切换失败，回退也未完成：${detail}`
+            : `切换失败，已恢复原运行模式：${detail}`;
+          return c.json({ ok: false, error: message, bridgeIsolated }, 500);
+        }
+        });
+        profileQueue = task.catch(() => {});
+        return task;
+      });
+      app.get("/connection/health", async (c) => {
+        try { return c.json({ ok: true, rest: await checkRestConnection(sdk, await readConfig(sdk)) }); }
+        catch { return c.json({ ok: true, rest: { state: "unknown", code: "SP_CONNECTION_UNAVAILABLE" } }); }
+      });
       app.get("/diagnose", async (c) => {
         try {
           const cfg = await readConfig(sdk);
@@ -623,6 +740,8 @@ export default defineApp(async (sdk) => {
             ok: true,
             baseUrl: cfg.baseUrl,
             hasToken: Boolean(cfg.accessToken),
+            enableUiAutomation: cfg.enableUiAutomation === true,
+            bridgeIsolated: cfg.bridgeIsolated === true,
             tokenSource: cfg.tokenSource ?? null,
             autoTokenTried: cfg.accessToken ? undefined : cfg.autoTokenError ?? undefined,
           });
@@ -651,9 +770,20 @@ export default defineApp(async (sdk) => {
           if (typeof body.accessToken !== "string") return c.json({ ok: false, error: "accessToken 必须是字符串" }, 400);
           patch.accessToken = body.accessToken.trim();
         }
+        if (body?.enableUiAutomation !== undefined) {
+          if (typeof body.enableUiAutomation !== "boolean") return c.json({ ok: false, error: "enableUiAutomation 必须是布尔值" }, 400);
+          patch.enableUiAutomation = body.enableUiAutomation;
+        }
         if (!Object.keys(patch).length) return c.json({ ok: false, error: "没有要写的字段" }, 400);
         try {
           for (const [key, value] of Object.entries(patch)) await sdk.config.set(key, value);
+          if (Object.hasOwn(patch, "enableUiAutomation")) {
+            const status = await bridge.status().catch(() => null);
+            if (status?.enabled && status.running && status.connected && !status.stopping &&
+                status.accepting !== false && !status.error && versionAtLeast(status.pluginVersion, "0.7.0")) {
+              await bridge.execute("ui.configure", { enabled: patch.enableUiAutomation });
+            }
+          }
           return c.json({ ok: true });
         } catch (error) {
           return c.json({ ok: false, error: String(error?.message ?? error) }, 500);
@@ -682,8 +812,7 @@ export default defineApp(async (sdk) => {
         }
         if (typeof body?.follow !== "boolean") return c.json({ ok: false, error: "follow 必须是布尔值" }, 400);
         try {
-          await sdk.config.set("followDesktopTheme", body.follow);
-          const state = await desktopTheme.sync(sdk, body.follow);
+          const state = await desktopTheme.setFollow(sdk, body.follow);
           return c.json({ ok: true, ...state });
         } catch (error) {
           return c.json({ ok: false, error: String(error?.message ?? error) }, 500);
@@ -695,10 +824,13 @@ export default defineApp(async (sdk) => {
   }
   // An unpaired installation remains REST-only. Restoring a user-enabled bridge
   // must not delay or break registration of the original task tools.
-  void bridge.restore().catch(async (error) => {
-    try { await sdk.logger.warn(`sp-tasks: companion bridge unavailable (${error?.code || "BRIDGE_ERROR"})`); }
-    catch { /* Optional bridge diagnostics must not break REST tools. */ }
-  });
+  // 连上之后立刻对齐 SP 的一天起点；读不到就沿用默认 00:00，不影响其他工具。
+  void bridge.restore()
+    .then((status) => (status?.connected === true ? refreshDayBoundary(bridge) : undefined))
+    .catch(async (error) => {
+      try { await sdk.logger.warn(`sp-tasks: companion bridge unavailable (${error?.code || "BRIDGE_ERROR"})`); }
+      catch { /* Optional bridge diagnostics must not break REST tools. */ }
+    });
   // 桌面卡片皮肤跟随：只在 Windows 上跑；开关在设置页，每 5 秒看一眼 Hana 主题。
   desktopTheme.startDesktopFollow(sdk);
 });

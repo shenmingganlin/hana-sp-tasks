@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { sp, SpError } from "../../sp-tasks/lib/sp.js";
 import { resolveDay } from "../../sp-tasks/lib/date.js";
+import { validateCommand } from "../../sp-tasks/lib/bridge-protocol.js";
 
 globalThis.fetch = async () => { throw new Error("Real network is forbidden in protocol tests"); };
 const cfg = { baseUrl: "http://sp.invalid", accessToken: "test-token" };
@@ -159,4 +160,24 @@ test("prototype property names cannot masquerade as valid natural-language dates
     assert.equal(result.ok, false, value);
     assert.equal(result.day, undefined, value);
   }
+});
+
+test("ui automation commands validate at the bridge boundary", () => {
+  assert.deepEqual(validateCommand("ui.configure", { enabled: true }), { op: "ui.configure", args: { enabled: true } });
+  assert.deepEqual(validateCommand("ui.probe", {}), { op: "ui.probe", args: {} });
+  assert.throws(() => validateCommand("ui.configure", { enabled: "yes" }), (error) => error.code === "SP_BRIDGE_BAD_INPUT");
+  assert.throws(() => validateCommand("ui.probe", { extra: 1 }), (error) => error.code === "SP_BRIDGE_BAD_INPUT");
+  assert.throws(() => validateCommand("ui.focus.start", {}), (error) => error.code === "SP_BRIDGE_BAD_INPUT");
+});
+
+test("project archive commands validate at the bridge boundary", () => {
+  assert.deepEqual(validateCommand("projects.archive", { projectId: "p1", expectedTitle: "Alpha", archived: true }),
+    { op: "projects.archive", args: { projectId: "p1", expectedTitle: "Alpha", archived: true } });
+  for (const args of [
+    null, {},
+    { projectId: "p1", expectedTitle: "Alpha" },
+    { projectId: "p1", expectedTitle: "", archived: true },
+    { projectId: "../p1", expectedTitle: "Alpha", archived: true },
+    { projectId: "p1", expectedTitle: "Alpha", archived: "yes" },
+  ]) assert.throws(() => validateCommand("projects.archive", args), (error) => error.code === "SP_BRIDGE_BAD_INPUT");
 });

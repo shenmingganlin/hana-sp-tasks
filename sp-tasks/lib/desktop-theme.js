@@ -43,6 +43,24 @@ const SKIN_NAMES = {
 };
 
 let started = false;
+// POST 和后台 tick 共用写队列，避免旧写入在关闭清理之后又把覆盖文件放回来。
+// GET 只观察文件，不排进写队列，慢读取不会拦住用户保存。
+const followStates = new WeakMap();
+function followState(sdk) {
+  if (!followStates.has(sdk)) followStates.set(sdk, { work: Promise.resolve(), cleanup: null, reconcile: null });
+  return followStates.get(sdk);
+}
+function queueThemeWrite(sdk, operation) {
+  const state = followState(sdk);
+  const result = state.work.then(operation);
+  state.work = result.catch(() => {});
+  return result;
+}
+
+function isMissing(error) {
+  return error?.code === "ENOENT" ||
+    ((!error?.code || error.code === "APP_HOST_ERROR") && /\bENOENT\b/.test(error?.message ?? ""));
+}
 
 /** Hana 用哪套，小窗就用同一套；auto 用 Hana 的亮色默认（暖纸）；认不出的退回新暖纸。 */
 export function skinForTheme(id) {
@@ -119,15 +137,29 @@ export async function status(sdk, follow, opts = {}) {
   const found = await exists(sdk, desktopSettingsPath(opts.root));
   const hana = await readHanaTheme(sdk, opts);
   const skin = hana.theme ? skinForTheme(hana.theme) : null;
+  let active = false;
+  let error = hana.error ?? null;
+  if (follow && found && skin) {
+    try {
+      const override = JSON.parse(await readText(sdk, file));
+      active = override?.theme === skin;
+      if (!active) error = "小窗的主题文件与 Hana 当前主题不一致，尚未跟随";
+    } catch (cause) {
+      error = `读不到小窗的主题文件：${cause?.message ?? cause}`;
+    }
+  }
+  // active 只表示动态跟随；关掉后若清理失败，仍要把真实失败留给设置页。
+  if (!follow && followState(sdk).cleanup?.error) error = followState(sdk).cleanup.error;
+  if (followState(sdk).reconcile) error = followState(sdk).reconcile.error;
   return {
     found,
     follow: !!follow,
     hanaTheme: hana.theme,
     skin,
     skinName: skin ? SKIN_NAMES[skin] ?? skin : null,
-    active: !!follow && found && !!skin,
+    active,
     file,
-    error: hana.error ?? null,
+    error,
   };
 }
 
@@ -151,24 +183,46 @@ async function writeTheme(sdk, skin, root) {
 
 async function removeTheme(sdk, root) {
   const file = desktopThemePath(root);
-  if (!file) return;
+  if (!file) throw new Error("拿不到用户目录");
+  // 只有明确不存在才能跳过删除，权限拒绝不能当作「已经删掉」。
   // 文件本来就不在时不要调 delete：Hana 的安装校验会把 lstat 的 ENOENT 当成安装失败。
-  if (!(await exists(sdk, file))) return;
+  try {
+    await sdk.resources.stat({ kind: "local-file", path: file });
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
   try {
     await sdk.resources.delete({ kind: "local-file", path: file });
-  } catch {
-    // 删不掉就算了，下一次同步会再试
+  } catch (error) {
+    if (!isMissing(error)) throw error;
   }
 }
 
-/** 立即同步一次；关掉跟随会删掉外部主题文件。 */
-export async function sync(sdk, follow, opts = {}) {
-  const st = await status(sdk, follow, opts);
-  if (!st.found) return { ...st, active: false };
-  if (!follow) {
-    await removeTheme(sdk, opts.root);
-    return { ...st, active: false, error: null };
+async function retryCleanup(sdk) {
+  const state = followState(sdk);
+  if (!state.cleanup) return null;
+  try {
+    await removeTheme(sdk, state.cleanup.opts.root);
+    state.cleanup = null;
+    return null;
+  } catch (error) {
+    state.cleanup.error = `删不了小窗的主题文件，覆盖可能仍生效，将重试清理：${error?.message ?? error}`;
+    return state.cleanup.error;
   }
+}
+
+/** 只在写队列内部调用，避免保存配置后再次入队而等待自己。 */
+async function syncNow(sdk, follow, opts) {
+  const state = followState(sdk);
+  if (follow) state.cleanup = null;
+  const st = await status(sdk, follow, opts);
+  if (!follow) {
+    state.cleanup = { opts, error: null };
+    const error = await retryCleanup(sdk);
+    return { ...st, active: false, error };
+  }
+  if (!st.found) return { ...st, active: false };
   if (!st.skin) return { ...st, active: false, error: st.error || "认不出 Hana 的主题" };
   try {
     await writeTheme(sdk, st.skin, opts.root);
@@ -176,6 +230,42 @@ export async function sync(sdk, follow, opts = {}) {
   } catch (error) {
     return { ...st, active: false, error: `写不了小窗的主题文件：${error?.message ?? error}` };
   }
+}
+
+/** 保存确认丢失时，只依据重新读到的布尔值协调；未知状态留给后续 tick 重试。 */
+async function reconcileFollow(sdk, readConfig = () => sdk.config.getAll()) {
+  const state = followState(sdk), pending = state.reconcile;
+  try {
+    const all = await readConfig();
+    if (typeof all?.[SETTING] !== "boolean") throw new Error("读不到有效的主题跟随开关");
+    const result = await syncNow(sdk, all[SETTING], pending.opts);
+    state.reconcile = null;
+    return result;
+  } catch (error) {
+    pending.error = `主题跟随设置保存未确认，实际状态尚无法协调，将重试：${error?.message ?? error}`;
+    throw error;
+  }
+}
+
+/** 立即同步一次；关掉跟随会删掉外部主题文件，失败交给后台继续重试。 */
+export function sync(sdk, follow, opts = {}) {
+  return queueThemeWrite(sdk, () => syncNow(sdk, follow, opts));
+}
+
+/** 配置和覆盖文件共用一个队列槽，多个设置页与后台 tick 都不能插入半次保存。 */
+export function setFollow(sdk, follow, opts = {}) {
+  return queueThemeWrite(sdk, async () => {
+    const state = followState(sdk);
+    try { await sdk.config.set(SETTING, follow); }
+    catch (error) {
+      state.reconcile = { opts, error: "主题跟随设置保存未确认，正在重新检查实际开关。" };
+      try { await reconcileFollow(sdk); }
+      catch { /* 协调失败已留在状态中；保留原保存异常，后台仍会重试。 */ }
+      throw error;
+    }
+    state.reconcile = null;
+    return syncNow(sdk, follow, opts);
+  });
 }
 
 /**
@@ -194,26 +284,38 @@ export function startDesktopFollow(sdk) {
     if (busy) return;
     busy = true;
     try {
-      const all = await sdk.config.getAll();
-      const follow = all?.[SETTING] === true;
-      if (!follow) {
-        if (lastFollow) await removeTheme(sdk);
-        lastFollow = false;
-        lastSkin = null;
-        return;
-      }
-      const st = await status(sdk, true);
-      if (!st.found) {
+      await queueThemeWrite(sdk, async () => {
+        const all = await sdk.config.getAll();
+        const state = followState(sdk);
+        if (state.reconcile) {
+          const st = await reconcileFollow(sdk, () => all);
+          lastFollow = st.follow;
+          lastSkin = st.active ? st.skin : null;
+          if (st.error) throw new Error(st.error);
+          return;
+        }
+        const follow = all?.[SETTING] === true;
+        if (!follow) {
+          if (lastFollow && !state.cleanup) state.cleanup = { opts: {}, error: null };
+          lastFollow = false;
+          lastSkin = null;
+          const error = await retryCleanup(sdk);
+          if (error) throw new Error(error);
+          return;
+        }
+        state.cleanup = null;
         lastFollow = true;
-        lastSkin = null;
-        return;
-      }
-      if (!st.skin) return; // 读不到 Hana 主题就保留上一次写好的文件
-      if (st.skin !== lastSkin || !(await exists(sdk, desktopThemePath()))) {
-        await writeTheme(sdk, st.skin);
-        lastSkin = st.skin;
-      }
-      lastFollow = true;
+        const st = await status(sdk, true);
+        if (!st.found) {
+          lastSkin = null;
+          return;
+        }
+        if (!st.skin) return; // 读不到 Hana 主题就保留上一次写好的文件
+        if (st.skin !== lastSkin || !st.active) {
+          await writeTheme(sdk, st.skin);
+          lastSkin = st.skin;
+        }
+      });
     } catch (error) {
       try {
         await sdk.logger.warn(`sp-tasks: desktop theme follow failed: ${error?.message ?? error}`);

@@ -70,11 +70,15 @@ export async function readConfig(sdk) {
   let baseUrl = DEFAULT_BASE_URL;
   let accessToken = "";
   let defaultProjectId = "";
+  let enableUiAutomation = false;
+  let bridgeIsolated = false;
   try {
     const all = await sdk.config.getAll();
     if (typeof all?.baseUrl === "string" && all.baseUrl.trim()) baseUrl = trimBaseUrl(all.baseUrl);
     if (typeof all?.accessToken === "string") accessToken = all.accessToken.trim();
     if (typeof all?.defaultProjectId === "string") defaultProjectId = all.defaultProjectId.trim();
+    if (all?.enableUiAutomation === true) enableUiAutomation = true;
+    if (all?.bridgeIsolated === true) bridgeIsolated = true;
   } catch (error) {
     throw new SpError("SP_CONFIG_UNREADABLE", `读不到应用设置：${error?.message ?? error}`);
   }
@@ -93,7 +97,7 @@ export async function readConfig(sdk) {
     }
   }
 
-  return { baseUrl, accessToken, defaultProjectId, tokenSource, autoTokenError };
+  return { baseUrl, accessToken, defaultProjectId, enableUiAutomation, bridgeIsolated, tokenSource, autoTokenError };
 }
 
 export function assertConfigured(cfg) {
