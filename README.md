@@ -2,7 +2,7 @@
 
 任务台是一个 [Hana](https://github.com/liliMozi/openhanako) App，把 [Super Productivity](https://super-productivity.com/)（SP）接入 Hana 对话。SP 是唯一的任务记录源，Hana 通过工具读写它：任务、计划日与截止日、计时与补记工时、重复规则、笔记、计数器、归档与恢复。配合 SP 扩展后，还能管理项目和标签、排序、偏好、快捷键、链接与文件附件元数据、工作上下文和面板命令。
 
-当前版本为 **任务台 0.16.1 / SP 扩展 0.8.1**。本版修复首次切换运行模式失败、技能误触发和主题跟随并发问题，移除独立教程卡片，并加入项目与计数器删除的宿主确认。任务数据按需读取，不再向每轮对话自动注入待办摘要。完整变更见 [发布说明](docs/releases/v0.16.1.md)。
+当前版本为 **任务台 0.16.2 / SP 扩展 0.8.1**。包含首次切换运行模式失败、技能误触发和主题跟随并发修复，移除独立教程卡片，并加入项目与计数器删除的宿主确认。任务数据按需读取，不再向每轮对话自动注入待办摘要。0.16.2 修正市场条目的下载地址格式，见 [本版发布说明](docs/releases/v0.16.2.md) 和 [功能更新说明](docs/releases/v0.16.1.md)。
 
 English: *Task Desk* connects Super Productivity to Hana chats. SP stays the single source of truth; Hana reads and writes it through tools. An optional SP plugin adds project/tag management, ordering, preferences, keyboard shortcuts, attachments and panel commands.
 
@@ -15,7 +15,7 @@ English: *Task Desk* connects Super Productivity to Hana chats. SP stays the sin
 
 也可以在 Hana 新对话中说「请使用任务台安装引导」，由助手按步骤检查和引导。
 
-从本地 0.16.0 升级时也使用新的 0.16.1 安装包；技能更新后刷新技能或开启新对话。教程卡片已移除，安装、扩展包保存、配对与运行模式选择统一在设置页完成。文件附件只登记本机路径元数据，不上传或读取文件内容。
+从本地 0.16.0 升级时也使用新的 0.16.2 安装包；技能更新后刷新技能或开启新对话。教程卡片已移除，安装、扩展包保存、配对与运行模式选择统一在设置页完成。文件附件只登记本机路径元数据，不上传或读取文件内容。
 
 ## 权限
 

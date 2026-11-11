@@ -22,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "sp-tasks"
 COMPANION = ROOT / "sp-hana-bridge"
 OUTPUT = ROOT / "dist-release"
-REPOSITORY = "https://github.com/shenmingganlin/hana-sp-tasks"
 TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 EXCLUDED_DIRECTORIES = {".git", "node_modules", "__pycache__"}
 TRANSIENT_DIRECTORIES = {"build", "coverage", "dist", "dist-release", "downloads", "logs", "temp", "tmp"}
@@ -178,7 +177,8 @@ def market_entry(manifest, files, archive_name, archive):
         "permissions": [{"capability": item} for item in capabilities],
         "compatibility": {"minAppVersion": manifest["minAppVersion"]},
         "archive": {
-            "url": f"{REPOSITORY}/releases/download/v{version}/{archive_name}",
+            # The market resolves this local asset against the approved tag.
+            "url": "{{BASE_URL}}/" + archive_name,
             "sha256": digest(archive),
             "size": len(archive),
             "format": "zip",
