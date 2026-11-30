@@ -25,6 +25,98 @@ test("onboarding route checks health without fetching task snapshots or configur
   assert.equal(b.posts.length, 0);
 });
 
+test("host update failure is explained on both read-only views and retry reuses the existing pairing", async () => {
+  let blocked = true;
+  const marker = "private-helper-error-sentinel";
+  const b = await backend({ enabled: true, runtimeError: () => blocked
+    ? Object.assign(new Error(marker), { code: "APP_RUNTIME_SANDBOX_UNAVAILABLE" }) : null });
+  const attempted = b.profiles.length;
+  for (const route of ["/bridge/connection", "/bridge/setup"]) {
+    const report = await (await b.fetch(route)).json();
+    assert.equal(report.bridge.enabled, true);
+    assert.equal(report.requirements.nativeIdentity, "not-checked");
+    assert.match(report.runtimeHelp.prompt, /--native-identity-status/);
+    assert.doesNotMatch(JSON.stringify(report), new RegExp(`${marker}|HANA-SP1\\.|${"c".repeat(43)}|${"p".repeat(43)}`));
+  }
+  assert.equal(b.profiles.length, attempted, "Read-only diagnostics never retry a runtime start");
+  blocked = false;
+  const response = await b.fetch("/bridge/retry", { method: "POST" });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.bridge.running, true);
+  assert.equal(result.pairingCode, undefined);
+  assert.equal(b.profiles.length, attempted + 1);
+  assert.equal(b.profiles.at(-1), "native");
+  assert.equal(b.commits.length, 0);
+  const fresh = await (await b.fetch("/bridge/connection")).json();
+  assert.equal(fresh.bridge.configured, true);
+  assert.equal(fresh.runtimeHelp, undefined);
+});
+
+test("retrying while host still fails is sanitized and never changes the mode", async () => {
+  const b = await backend({ enabled: true, runtimeError: () => Object.assign(new Error("private-sentinel"), { code: "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY" }) });
+  const res = await b.fetch("/bridge/retry", { method: "POST" });
+  assert.equal(res.status, 503);
+  const result = await res.json();
+  assert.equal(result.code, "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY");
+  assert.doesNotMatch(JSON.stringify(result), /private-sentinel|HANA-SP1/);
+  assert.ok(b.profiles.every(profile => profile === "native"));
+  assert.equal(b.commits.length, 0);
+});
+
+test("retry refuses a disabled bridge instead of generating credentials or starting it", async () => {
+  const b = await backend();
+  const res = await b.fetch("/bridge/retry", { method: "POST" });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "SP_BRIDGE_DISABLED");
+  assert.equal(b.profiles.length, 0);
+});
+
+test("the recovery UI opens its guide without writes, then explicitly retries and withdraws old help", async () => {
+  let blocked = true;
+  const b = await backend({ enabled: true, runtimeError: () => blocked
+    ? Object.assign(new Error("private-sentinel"), { code: "APP_RUNTIME_SANDBOX_UNAVAILABLE" }) : null });
+  const p = await page(b);
+  assert.equal(p.get("bridge-runtime-help").hidden, false);
+  assert.match(p.get("bridge-runtime-prompt").value, /APP_RUNTIME_SANDBOX_UNAVAILABLE/);
+  await p.click("bridge-recovery-action");
+  assert.equal(p.get("bridge-help").open, true);
+  assert.equal(b.posts.length, 0);
+  blocked = false;
+  b.setConnected(true);
+  await p.click("bridge-runtime-retry");
+  assert.deepEqual(b.posts.map(post => post.path), ["/bridge/retry"]);
+  assert.equal(p.get("bridge-runtime-help").hidden, true);
+  assert.equal(p.get("bridge-runtime-prompt").value, "");
+  assert.equal(p.get("bridge-code").value, "");
+  assert.match(p.get("bridge-summary").textContent, /已连接/);
+});
+
+test("an initial pairing start failure immediately exposes host help without another pairing attempt", async () => {
+  const b = await backend({ runtimeError: () => Object.assign(new Error("private-sentinel"), { code: "APP_RUNTIME_SANDBOX_UNAVAILABLE" }) });
+  const p = await page(b);
+  await p.bridgeAction("pair");
+  assert.equal(p.get("bridge-runtime-help").hidden, false);
+  assert.equal(p.get("bridge-runtime-retry").disabled, false);
+  assert.equal(p.get("bridge-code-field").hidden, true);
+  assert.deepEqual(b.posts.map(post => post.path), ["/bridge/pair"]);
+  assert.doesNotMatch(p.get("bridge-runtime-prompt").value, /private-sentinel|HANA-SP1\./);
+});
+
+test("local-machine recovery preserves the saved profile without offering Windows identity repair", async () => {
+  let blocked = true;
+  const b = await backend({ enabled: true, config: { bridgeIsolated: true }, runtimeError: () => blocked
+    ? Object.assign(new Error("private-sentinel"), { code: "APP_RUNTIME_SANDBOX_UNAVAILABLE" }) : null });
+  const report = await (await b.fetch("/bridge/connection")).json();
+  assert.doesNotMatch(JSON.stringify(report.runtimeHelp), /1306|--native-identity/);
+  blocked = false;
+  const result = await (await b.fetch("/bridge/retry", { method: "POST" })).json();
+  assert.equal(result.bridge.desiredProfile, "local-machine");
+  assert.equal(result.bridge.observedProfile, "local-machine");
+  assert.equal(b.config.bridgeIsolated, true);
+  assert.equal(b.commits.length, 0);
+});
+
 test("a pairing response from before hide cannot reveal a code after returning", async () => {
   const b = await backend();
   const entered = deferred(), release = deferred();

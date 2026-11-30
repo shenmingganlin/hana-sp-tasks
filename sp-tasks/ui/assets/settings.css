@@ -227,6 +227,10 @@ code {
 
 .panel > .hint { margin: 2px 0 10px; }
 
+#bridge-runtime-help { display: grid; gap: 10px; }
+.runtime-help-steps { display: grid; gap: 6px; padding-left: 20px; }
+#bridge-runtime-prompt { line-height: 1.6; resize: vertical; }
+
 /* 诊断步骤 */
 .steps { display: grid; padding: 0; list-style: none; }
 

@@ -8,11 +8,11 @@ export function projectRecovery({ bridge, pairing, requirements, compatibility }
   }
   if (code === "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY" || requirements?.nativeIdentity === "not-ready") {
     return { kind: "host", title: "native 身份未就绪",
-      detail: "宿主明确报告身份未就绪；请核实 Hana 官方身份状态，确认需要后再授权初始化。", action: "hana-help" };
+      detail: "Hana 明确报告 native 身份未就绪。可复制诊断请助手核实官方身份状态，确认需要后再授权处理；原配对保留。", action: "hana-help" };
   }
   if (code === "APP_RUNTIME_SANDBOX_UNAVAILABLE") {
     return { kind: "host", title: "Hana 运行环境未就绪",
-      detail: "宿主没有提供具体原因。请查看当前运行模式的 Hana 诊断；现有配对保留，不自动更改系统权限。", action: "hana-help" };
+      detail: "Hana 未能提供所选模式的运行环境，具体原因尚未确认。可复制诊断请助手排查；现有配对保留，无需先重新配对。", action: "hana-help" };
   }
   if (code === "APP_RUNTIME_LOCAL_MACHINE_DENIED" || code === "APP_RUNTIME_NATIVE_DENIED") {
     const profile = code === "APP_RUNTIME_LOCAL_MACHINE_DENIED" ? "local-machine" : "native";

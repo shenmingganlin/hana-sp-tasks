@@ -4,6 +4,7 @@ import path from "node:path";
 import { bridgeCompatibility, capabilityCatalog, BUNDLED_PLUGIN_VERSION, RECOMMENDED_PLUGIN_VERSION, RUNTIME_PERMISSIONS } from "./capabilities.js";
 import { projectPairing } from "./pairing-state.js";
 import { projectRecovery } from "./recovery-projection.js";
+import { buildRuntimeHelp } from "./runtime-help.js";
 
 const PACKAGE_ROOT = new URL("../assets/companion/", import.meta.url);
 const FILE_NAME = "hana-sp-bridge.zip";
@@ -118,9 +119,11 @@ export function createBridgeSetup({ bridge, version, extensions = [], uiAutomati
       platform, permissions: [...RUNTIME_PERMISSIONS],
     };
     const compatibility = bridgeCompatibility(observed);
+    const recovery = projectRecovery({ bridge: observed, pairing, requirements, compatibility });
+    const runtimeHelp = buildRuntimeHelp({ version, bridge: observed, recovery, requirements });
     return {
       app: { version }, plugin, bridge: observed, pairing, compatibility,
-      recovery: projectRecovery({ bridge: observed, pairing, requirements, compatibility }),
+      recovery, ...(runtimeHelp ? { runtimeHelp } : {}),
       // A connection-only read never probed UI state; report null (unknown) rather
       // than "off", so the page never downgrades an enabled automation to disabled.
       settings: { enableUiAutomation: ui?.enabled === true },

@@ -39,7 +39,7 @@ export async function backend(options = {}) {
   const enteredStat = deferred(), releaseStat = deferred();
   let heldStat = false, denyDelete = false, holdStat = options.holdInitialThemeStat === true, connected = options.connected === true;
   if (options.enabled) store.set("sp-bridge-v1", { protocol: 1, enabled: true, controlToken: "c".repeat(43), pluginToken: "p".repeat(43) });
-  let live = options.enabled ? { runtimeId: "synthetic-runtime", profile: config.bridgeIsolated ? "local-machine" : "native", state: "ready", service: { id: "sp-bridge", state: "ready", port: 3877 } } : null;
+  let live = options.enabled && !options.runtimeError ? { runtimeId: "synthetic-runtime", profile: config.bridgeIsolated ? "local-machine" : "native", state: "ready", service: { id: "sp-bridge", state: "ready", port: 3877 } } : null;
   let runtimeSequence = 0;
   const companionApi = { cfg: { appVersion: "19.3.1" }, getAppState: async () => ({ globalConfig: { localization: { lng: "zh-CN" } } }) };
   let execute = createCommandExecutor(companionApi);
@@ -102,6 +102,8 @@ export async function backend(options = {}) {
       start: async (input) => {
         assert.ok(!live || !["starting", "ready", "stopping"].includes(live.state), "Do not overlap bridge runtimes");
         profiles.push(input.profile);
+        const failure = options.runtimeError?.();
+        if (failure) throw failure;
         if (options.denyStart?.(input.profile, profiles) || options.denyLocal && input.profile === "local-machine") throw Object.assign(new Error("Synthetic start denied"), { code: "APP_RUNTIME_LOCAL_MACHINE_DENIED" });
         live = { runtimeId: `synthetic-runtime-${++runtimeSequence}`, profile: input.profile, state: options.slowLocal && input.profile === "local-machine" ? "starting" : "ready",
           startedAt: new Date().toISOString(), service: { id: "sp-bridge", state: options.slowLocal && input.profile === "local-machine" ? "pending" : "ready", port: 3877 } };

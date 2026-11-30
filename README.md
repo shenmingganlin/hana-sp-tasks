@@ -2,7 +2,7 @@
 
 任务台是一个 [Hana](https://github.com/liliMozi/openhanako) App，把 [Super Productivity](https://super-productivity.com/)（SP）接入 Hana 对话。SP 是唯一的任务记录源，Hana 通过工具读写它：任务、计划日与截止日、计时与补记工时、重复规则、笔记、计数器、归档与恢复。配合 SP 扩展后，还能管理项目和标签、排序、偏好、快捷键、链接与文件附件元数据、工作上下文和面板命令。
 
-当前版本为 **任务台 0.16.2 / SP 扩展 0.8.1**。包含首次切换运行模式失败、技能误触发和主题跟随并发修复，移除独立教程卡片，并加入项目与计数器删除的宿主确认。任务数据按需读取，不再向每轮对话自动注入待办摘要。0.16.2 修正市场条目的下载地址格式，见 [本版发布说明](docs/releases/v0.16.2.md) 和 [功能更新说明](docs/releases/v0.16.1.md)。
+当前版本为 **任务台 0.16.3 / SP 扩展 0.8.1**。遇到 Hana 运行环境或权限异常时，设置页提供处理步骤、可预览复制的脱敏求助文本，以及保留原配对的桥接重试入口。沿用 0.16.2 的市场格式修正和此前稳定化修复，见 [本版发布说明](docs/releases/v0.16.3.md) 和 [功能更新说明](docs/releases/v0.16.1.md)。
 
 English: *Task Desk* connects Super Productivity to Hana chats. SP stays the single source of truth; Hana reads and writes it through tools. An optional SP plugin adds project/tag management, ordering, preferences, keyboard shortcuts, attachments and panel commands.
 
@@ -15,7 +15,7 @@ English: *Task Desk* connects Super Productivity to Hana chats. SP stays the sin
 
 也可以在 Hana 新对话中说「请使用任务台安装引导」，由助手按步骤检查和引导。
 
-从本地 0.16.0 升级时也使用新的 0.16.2 安装包；技能更新后刷新技能或开启新对话。教程卡片已移除，安装、扩展包保存、配对与运行模式选择统一在设置页完成。文件附件只登记本机路径元数据，不上传或读取文件内容。
+从此前公开版本或本地测试包升级时，使用新的 0.16.3 安装包；技能更新后刷新技能或开启新对话。教程卡片已移除，安装、扩展包保存、配对与运行模式选择统一在设置页完成。连接故障时，可在设置页点「请助手排查」并复制文本到 Hana 新对话；先只读确认原因，必要的系统身份变更仍需用户明确确认。文件附件只登记本机路径元数据，不上传或读取文件内容。
 
 ## 权限
 
@@ -27,7 +27,7 @@ English: *Task Desk* connects Super Productivity to Hana chats. SP stays the sin
 | `app/resources.write` | 用户点击保存时把内置 SP 扩展包写到用户选择的位置 |
 | `app/runtime.execute` / `app/runtime.native` / `app/runtime.network` | 运行桥接服务，只监听 `127.0.0.1:3877`，供 SP 扩展连接 |
 | `app/runtime.local-machine` | 用户在设置页明确确认后，可将桥接切换为当前 Windows 账户运行；无文件系统隔离 |
-| `app/ui.clipboard-write` | 用户点击复制配对码 |
+| `app/ui.clipboard-write` | 用户点击复制配对码、保存路径、下载地址或脱敏求助文本 |
 | `app/ui.open-external` | 用户点击桌面卡片下载按钮时打开固定的 GitHub Release 页面 |
 
 应用的网络出站白名单只允许本机回环地址。桥接运行使用宿主的较宽网络授权，服务代码只监听回环地址，不对外发送请求。桥接默认停用，用户在设置页配对后才启用。默认 native 模式在 Windows 上需要 Hana 的 native sandbox 身份已初始化，首次启动约需一分钟；local-machine 模式需要对应宿主授权，应用不会自动切换或提权。

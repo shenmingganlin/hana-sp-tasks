@@ -114,6 +114,20 @@
               <li><code>app/runtime.network</code>：允许服务网络访问</li>
             </ul>
             <p class="hint" id="bridge-native-help">Windows 的 native 使用专用运行身份。只有宿主明确报告身份未就绪，才检查官方初始化流程；通用启动失败不能证明需要初始化。本页不提权、不自动降级。首次启动时会自动等待并检查。</p>
+            <div class="panel" id="bridge-runtime-help" hidden>
+              <h3>请助手排查连接</h3>
+              <ol class="runtime-help-steps" id="bridge-runtime-steps"></ol>
+              <label class="field">
+                <span class="label">发给助手的求助文本</span>
+                <textarea id="bridge-runtime-prompt" rows="8" readonly spellcheck="false" aria-describedby="bridge-runtime-prompt-hint"></textarea>
+              </label>
+              <p class="hint" id="bridge-runtime-prompt-hint">只包含版本、运行模式、错误码和连接状态，不包含令牌或配对码。复制后粘贴到 Hana 新对话，由助手先检查，再引导处理需要你确认的步骤。</p>
+              <div class="row">
+                <button type="button" class="btn" id="bridge-runtime-copy" disabled>复制求助文本</button>
+                <button type="button" class="btn btn-ghost" id="bridge-runtime-retry" hidden disabled>重试启动桥接</button>
+              </div>
+              <p class="status" id="bridge-runtime-copy-status" role="status" aria-live="polite"></p>
+            </div>
             <p class="hint">桥接只监听本机，不向 SP 传送 Hana 令牌。停用只停止扩展命令，不改 SP 任务。</p>
             <div id="bridge-assistant-setup">
               <p class="hint">也可以在 Hana 新对话里说：<strong>请使用任务台安装引导，帮我完成 SP 扩展安装与连接。</strong>助手会先征求同意，再引导需要你确认的步骤。</p>

@@ -133,6 +133,7 @@ async function openPage(fetchImpl, { setupFetch = () => json(200, setupReport())
     copyPluginPath: () => vm.runInContext("copyPluginPath()", context),
     openDesktopCards: () => vm.runInContext("openDesktopCards()", context),
     copyDesktopCardsLink: () => vm.runInContext("copyDesktopCardsLink()", context),
+    copyRuntimeHelp: () => vm.runInContext("copyRuntimeHelp()", context),
   };
 }
 
@@ -174,6 +175,66 @@ test("安装步骤和主按钮直接可见，排障说明和助手引导收在�
   assert.deepEqual(page.picks, []); assert.deepEqual(page.clipboardWrites, []); assert.deepEqual(page.downloads, []);
   assert.deepEqual(page.elements.get("bridge-assistant-setup").listeners, {});
   assert.doesNotMatch(source, /hana\.(?:chat|sessions|agents|messages)\b/);
+});
+
+function hostFailureReport(overrides = {}) {
+  return setupReport({ bridge: { available: true, enabled: true, configured: true, connected: false, running: false,
+    desiredProfile: "native", error: { code: "APP_RUNTIME_SANDBOX_UNAVAILABLE", message: "宿主运行环境未就绪" } },
+    recovery: { kind: "host", title: "Hana 运行环境未就绪", detail: "请助手先核实原因", action: "hana-help" },
+    runtimeHelp: { steps: ["先只读检查", "确认后修复", "重试启动桥接"], prompt: "请使用任务台安装与连接引导。系统 win32，模式 native，错误码 APP_RUNTIME_SANDBOX_UNAVAILABLE。" }, ...overrides });
+}
+
+test("运行环境故障提供可预览的助手文本，仅明确点击才复制", async () => {
+  const page = await openPage(() => json(200, { ok: true, verdict: "本地接口已就绪", steps: [] }),
+    { setupFetch: () => json(200, hostFailureReport()) });
+  assert.equal(page.elements.get("bridge-runtime-help").hidden, false);
+  assert.equal(page.elements.get("bridge-recovery-action").textContent, "请助手排查");
+  assert.equal(page.elements.get("bridge-runtime-steps").children.length, 3);
+  assert.deepEqual(page.clipboardWrites, []);
+  assert.ok(page.calls.every(({ init }) => !init?.method || init.method === "GET"));
+  await page.elements.get("bridge-recovery-action").listeners.click();
+  assert.equal(page.elements.get("bridge-help").open, true);
+  assert.deepEqual(page.clipboardWrites, []);
+  await page.copyRuntimeHelp();
+  assert.deepEqual(page.clipboardWrites, [page.elements.get("bridge-runtime-prompt").value]);
+  assert.match(page.elements.get("bridge-runtime-copy-status").textContent, /已复制/);
+});
+
+test("助手文本剪贴板授权失败时可手动选中复制", async () => {
+  const page = await openPage(() => json(200, { ok: true, verdict: "就绪", steps: [] }),
+    { setupFetch: () => json(200, hostFailureReport()), clipboard: async () => ({ written: false }) });
+  await page.copyRuntimeHelp();
+  assert.equal(page.elements.get("bridge-runtime-prompt").selected, true);
+  assert.match(page.elements.get("bridge-runtime-copy-status").textContent, /手动复制/);
+  assert.equal(page.elements.get("bridge-runtime-copy").disabled, false);
+});
+
+test("连接恢复或状态读取失败会清除过期求助文本", async () => {
+  let report = hostFailureReport(), status = 200;
+  const page = await openPage(() => json(200, { ok: true, verdict: "就绪", steps: [] }),
+    { setupFetch: () => json(status, report) });
+  report = setupReport({ recovery: { kind: "connected", title: "已连接", detail: "连接正常", action: "none" } });
+  await page.bridgeAction("status");
+  assert.equal(page.elements.get("bridge-runtime-help").hidden, true);
+  assert.equal(page.elements.get("bridge-runtime-prompt").value, "");
+  await page.copyRuntimeHelp();
+  assert.deepEqual(page.clipboardWrites, []);
+  report = hostFailureReport();
+  await page.bridgeAction("status");
+  assert.equal(page.elements.get("bridge-runtime-help").hidden, false);
+  status = 503; report = { ok: false, error: "状态未知" };
+  await page.bridgeAction("status");
+  assert.equal(page.elements.get("bridge-runtime-help").hidden, true);
+  assert.equal(page.elements.get("bridge-runtime-prompt").value, "");
+});
+
+test("已停用桥接不会显示重试启动入口，求助复制不会启用服务", async () => {
+  const report = hostFailureReport(); report.bridge.enabled = false;
+  const page = await openPage(() => json(200, { ok: true, verdict: "就绪", steps: [] }),
+    { setupFetch: () => json(200, report) });
+  assert.equal(page.elements.get("bridge-runtime-retry").hidden, true);
+  await page.copyRuntimeHelp();
+  assert.ok(page.calls.every(({ init }) => !init?.method || init.method === "GET"));
 });
 
 test("桥接配对码只在明确点击后显示，刷新状态会清除凭据", async () => {

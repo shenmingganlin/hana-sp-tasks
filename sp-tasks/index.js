@@ -648,6 +648,25 @@ export default defineApp(async (sdk) => {
         try { return c.json({ ok: true, bridge: await bridge.disable() }); }
         catch (error) { return c.json({ ok: false, error: String(error?.message || "无法断开配套插件。") }, 500); }
       });
+      // Explicit recovery of an already-enabled bridge: no new credentials,
+      // permission initialization or profile changes. GET status stays read-only.
+      app.post("/bridge/retry", async (c) => {
+        try {
+          const before = await bridge.status();
+          if (before.enabled !== true) return c.json({ ok: false, code: "SP_BRIDGE_DISABLED", error: "桥接已停用；如需使用，请通过启用入口操作。" }, 409);
+          try {
+            await bridge.restore();
+            return c.json({ ok: true, bridge: await bridge.status() });
+          }
+          catch (error) {
+            if (error?.code !== "SP_BRIDGE_STARTING") throw error;
+            return c.json({ ok: true, pending: true, bridge: await bridge.status() }, 202);
+          }
+        } catch (error) {
+          const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,99}$/.test(error.code) ? error.code : "SP_BRIDGE_ERROR";
+          return c.json({ ok: false, code, error: "桥接尚未恢复，请查看当前连接诊断；现有配对保留。" }, 503);
+        }
+      });
       // 设置面不能调 saveFile；由用户在设置里选文件夹，后台把校验过的 ZIP 写进去。
       app.post("/bridge/export", async (c) => {
         let body;

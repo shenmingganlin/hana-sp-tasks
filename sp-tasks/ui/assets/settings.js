@@ -25,6 +25,12 @@ const bridgeCode = $("bridge-code");
 const bridgeCodeField = $("bridge-code-field");
 const bridgeButtons = [$("bridge-refresh"), $("bridge-pair"), $("bridge-disable")];
 const bridgeRecoveryAction = $("bridge-recovery-action");
+const runtimeHelpPanel = $("bridge-runtime-help");
+const runtimePrompt = $("bridge-runtime-prompt");
+const runtimeCopy = $("bridge-runtime-copy");
+const runtimeRetry = $("bridge-runtime-retry");
+const runtimeCopyStatus = $("bridge-runtime-copy-status");
+let runtimeCopyBusy = false;
 const bridgeDownload = $("bridge-download");
 const bridgeDownloadStatus = $("bridge-download-status");
 const bridgeCopyPath = $("bridge-copy-path");
@@ -425,6 +431,12 @@ function validateBridgeSetup(result) {
       !["wait", "pair", "download", "inspect", "hana-help", "none"].includes(result.recovery.action))) {
     throw new Error("扩展恢复信息格式不完整，请重新检查。");
   }
+  if (result.runtimeHelp !== undefined && (typeof result.runtimeHelp?.prompt !== "string" ||
+      !result.runtimeHelp.prompt || result.runtimeHelp.prompt.length > 6000 ||
+      !Array.isArray(result.runtimeHelp.steps) || result.runtimeHelp.steps.length > 6 ||
+      !result.runtimeHelp.steps.every((step) => typeof step === "string" && step.length <= 600))) {
+    throw new Error("运行排障信息格式不完整，请重新检查。");
+  }
 }
 
 function renderBridgeCapabilities() {
@@ -463,12 +475,24 @@ function renderBridgeCapabilities() {
 
 function renderBridgeRecovery() {
   const recovery = bridgeSetup?.recovery;
+  const help = recovery?.action === "hana-help" ? bridgeSetup.runtimeHelp : null;
+  runtimeHelpPanel.hidden = !help;
+  if (runtimePrompt.value !== (help?.prompt || "")) {
+    runtimePrompt.value = help?.prompt || "";
+    runtimeCopyStatus.textContent = "";
+  }
+  $("bridge-runtime-steps").replaceChildren();
+  for (const step of help?.steps || []) $("bridge-runtime-steps").append(element("li", "hint", step));
+  runtimeRetry.hidden = !help || bridgeSetup?.bridge.enabled !== true;
+  runtimeCopy.disabled = runtimeCopyBusy || !help;
+  runtimeRetry.disabled = bridgeBusy || profileBusy || !help || bridgeSetup?.bridge.enabled !== true ||
+    bridgeSetup.bridge.stopping === true || bridgeSetup.bridge.transitioning === true;
   $("bridge-recovery").hidden = !recovery;
   if (!recovery) return; // Old backends keep the existing bridge status projection.
   $("bridge-recovery-title").textContent = recovery.title;
   $("bridge-recovery-detail").textContent = recovery.detail;
   const labels = { wait: "重新检查", pair: recovery.kind === "disabled" ? "重新启用（沿用原配对）" : bridgeSetup.bridge.enabled ? "显示现有配对码" : "启用并显示配对码", download: "保存扩展包",
-    inspect: "重新检查", "hana-help": "查看运行诊断" };
+    inspect: "重新检查", "hana-help": help ? "请助手排查" : "查看运行诊断" };
   bridgeRecoveryAction.hidden = recovery.action === "none";
   bridgeRecoveryAction.textContent = labels[recovery.action] || "";
   updateBridgeButtons();
@@ -547,6 +571,33 @@ function updateBridgeButtons() {
   bridgeRecoveryAction.disabled = locked || !action || action === "none" ||
     action === "pair" && $("bridge-pair").disabled || action === "download" && bridgeDownload.disabled;
   if (bridgeCopyPath) bridgeCopyPath.disabled = exportBusy || !savedPluginPath;
+  runtimeCopy.disabled = runtimeCopyBusy || !runtimePrompt.value;
+  runtimeRetry.disabled = locked || !runtimePrompt.value || bridgeSetup?.bridge.enabled !== true ||
+    bridgeSetup.bridge.stopping === true || bridgeSetup.bridge.transitioning === true;
+}
+
+async function copyRuntimeHelp() {
+  const prompt = runtimePrompt.value;
+  if (runtimeCopyBusy || runtimeHelpPanel.hidden || !prompt) return;
+  runtimeCopyBusy = true;
+  runtimeCopy.disabled = true;
+  runtimeCopyStatus.textContent = "正在复制…";
+  runtimeCopyStatus.dataset.fault = "false";
+  try {
+    const result = await hana.clipboard.writeText(prompt);
+    if (result?.written !== true) throw new Error("Clipboard unconfirmed");
+    if (runtimePrompt.value === prompt) runtimeCopyStatus.textContent = "已复制，粘贴到 Hana 新对话，请助手先检查再引导修复。";
+  } catch {
+    if (runtimePrompt.value === prompt && !runtimeHelpPanel.hidden) {
+      runtimePrompt.focus();
+      runtimePrompt.select();
+      runtimeCopyStatus.dataset.fault = "true";
+      runtimeCopyStatus.textContent = "没能自动复制，已选中求助文本，请按 Ctrl+C（Mac：Command+C）手动复制。";
+    }
+  } finally {
+    runtimeCopyBusy = false;
+    updateBridgeButtons();
+  }
 }
 
 function clearPairingCode() {
@@ -641,7 +692,14 @@ async function bridgeAction(action, { automatic = false, full = false } = {}) {
     $("bridge-connected-actions").hidden = false;
     $("bridge-compatibility").hidden = true;
     $("bridge-package-info").textContent = "暂时无法读取扩展安装信息，请点刷新。";
+    renderBridgeRecovery();
     renderBridgeCapabilities();
+    // A failed explicit start already has host diagnostics. Refresh them now so
+    // the assistant guide is available without another startup attempt.
+    if (action !== "status" && ["APP_RUNTIME_SANDBOX_UNAVAILABLE", "APP_RUNTIME_NATIVE_IDENTITY_NOT_READY",
+      "APP_RUNTIME_NATIVE_DENIED", "APP_RUNTIME_LOCAL_MACHINE_DENIED"].includes(error?.code)) {
+      try { await readBridgeSetup(); } catch { /* Keep the original action error. */ }
+    }
   } finally {
     bridgeBusy = false;
     updateBridgeButtons();
@@ -874,7 +932,17 @@ bridgeRecoveryAction.addEventListener("click", () => {
   if (action === "wait" || action === "inspect") void bridgeAction("status");
   else if (action === "pair") void bridgeAction("pair");
   else if (action === "download") void exportPlugin();
-  else if (action === "hana-help") $("bridge-help").open = true;
+  else if (action === "hana-help") {
+    $("bridge-help").open = true;
+    if (!runtimeHelpPanel.hidden) {
+      runtimePrompt.focus();
+      runtimeHelpPanel.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
+  }
+});
+runtimeCopy.addEventListener("click", () => { void copyRuntimeHelp(); });
+runtimeRetry.addEventListener("click", () => {
+  if (!runtimeRetry.disabled && !runtimeRetry.hidden) void bridgeAction("retry");
 });
 $("bridge-refresh").addEventListener("click", () => { void bridgeAction("status"); });
 $("bridge-pair").addEventListener("click", () => { void bridgeAction("pair"); });
